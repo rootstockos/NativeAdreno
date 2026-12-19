@@ -115,11 +115,14 @@ bool ownedIndex(uint64_t page,uint64_t *at)
     *at=gPhysSize/4096+page/4096;
     return true;
 }
+/* Every 4 KiB page of an owned span, through the end of its last CPU page: on a 16 KiB kernel an owned BO holds that whole page, and a
+ * client view maps all of it. */
 void noteOwned(const NativeAdrenoPhysicalSpan *spans,size_t count,bool owned)
 {
     uint64_t *bits=ownedMap();
     if(!bits)return;
-    for(size_t i=0;i<count;++i)for(uint64_t page=spans[i].physical;page<spans[i].physical+spans[i].bytes;page+=4096) {
+    const uint64_t cpu=NativeAdrenoCpuPageBytes();
+    for(size_t i=0;i<count;++i)for(uint64_t page=spans[i].physical,end=(spans[i].physical+spans[i].bytes+cpu-1)&~(cpu-1);page<end;page+=4096) {
         uint64_t at=0;
         if(!ownedIndex(page,&at))continue;
         const uint64_t bit=UINT64_C(1)<<(at%64);
@@ -195,16 +198,17 @@ IOReturn chunkMake(size_t bytes)
     const uint64_t limit=UINT64_C(1)<<pool.bits;
     IOBufferMemoryDescriptor *descriptor=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
         static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone)|kIOMemoryPhysicallyContiguous,
-        bytes,(limit-1)&~UINT64_C(4095));
+        bytes,(limit-1)&~uint64_t(NativeAdrenoCpuPageBytes()-1));
     if(!descriptor)return kIOReturnNoMemory;
     if(descriptor->prepare()!=kIOReturnSuccess) {descriptor->release();return kIOReturnNoMemory;}
     IOByteCount length=0,tail=0;
+    const uint64_t cpu=NativeAdrenoCpuPageBytes();
     const addr64_t first=descriptor->getPhysicalSegment(0,&length,kIOMemoryMapperNone);
     const addr64_t last=descriptor->getPhysicalSegment(bytes-4096,&tail,kIOMemoryMapperNone);
     unsigned char *virt=static_cast<unsigned char *>(descriptor->getBytesNoCopy());
     Chunk &c=pool.chunks[pool.live];
     c=Chunk{};c.descriptor=descriptor;c.virt=virt;c.physical=first;c.bytes=bytes;
-    if(!first || (first&4095) || !virt || ((uintptr_t)virt&4095) || last!=first+bytes-4096 || first>=limit ||
+    if(!first || (first&(cpu-1)) || !virt || ((uintptr_t)virt&(cpu-1)) || (bytes&(cpu-1)) || last!=first+bytes-4096 || first>=limit ||
         bytes>limit-first || descriptor->getLength()!=bytes || !extentGrow(c)) {
         if(c.free)IODeleteData(c.free,PoolExtent,c.capacity);
         (void)descriptor->complete();descriptor->release();c=Chunk{};return kIOReturnUnsupported;
@@ -279,19 +283,23 @@ IOReturn NativeAdrenoMemory::allocatePooled(size_t bytes,unsigned bits,size_t bu
     if(!bytes || (bytes&4095) || !outputWidth(bits) || !budget)return kIOReturnBadArgument;
     if(bytes>budget)return kIOReturnNoResources;
     if(!pool.live || pool.bits>bits)return kIOReturnNoSpace;
+    /* Cut in whole CPU pages, so every pooled BO starts on one and no client view (a 16 KiB kernel maps whole 16 KiB pages) reaches a
+     * neighbour's memory; the GPU maps only the bytes asked for. */
+    const size_t backing=NativeAdrenoCpuPageRound(bytes);
+    if(!backing)return kIOReturnBadArgument;
     unsigned slot=0;size_t offset=0;
-    if(!poolTake(bytes,write_combined,&slot,&offset)) {native_adreno_pool_stats[2]=native_adreno_pool_stats[2]+1;return kIOReturnNoSpace;}
+    if(!poolTake(backing,write_combined,&slot,&offset)) {native_adreno_pool_stats[2]=native_adreno_pool_stats[2]+1;return kIOReturnNoSpace;}
     const Chunk &c=pool.chunks[slot];
     spans_=IONewData(NativeAdrenoPhysicalSpan,1);
-    if(!spans_) {poolGive(slot,offset,bytes);return kIOReturnNoMemory;}
+    if(!spans_) {poolGive(slot,offset,backing);return kIOReturnNoMemory;}
     span_capacity_=1;span_count_=1;spans_[0]={0,c.physical+offset,bytes};
     mapping_=c.virt+offset;bytes_=bytes;pooled_=true;pool_chunk_=slot;pool_offset_=offset;prepared_=true;
     write_combined_=c.write_combined;
-    bzero(mapping_,bytes);
+    bzero(mapping_,backing);
     IOReturn status=kIOReturnSuccess;
     /* Through a write-combined chunk's own mapping the zeros go to DRAM; the barrier completes them. */
     if(c.write_combined)__asm__ volatile("dsb sy":::"memory");
-    else {status=NativeAdrenoMaintainOwnedPages(mapping_,bytes,NativeAdrenoClean);NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,bytes);}
+    else {status=NativeAdrenoMaintainOwnedPages(mapping_,backing,NativeAdrenoClean);NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,backing);}
     if(status!=kIOReturnSuccess) {write_combined_=false;(void)release();return status;}
     native_adreno_pool_stats[1]=native_adreno_pool_stats[1]+1;
     return kIOReturnSuccess;
@@ -347,21 +355,26 @@ IOReturn NativeAdrenoMemory::allocate(size_t bytes,unsigned bits,bool contiguous
     if(bytes>budget)return kIOReturnNoResources;
     NativeAdrenoCpuState cpu{};
     IOReturn status=NativeAdrenoQueryCpu4K(&cpu);if(status!=kIOReturnSuccess)return status;
+    /* The VM's whole CPU pages (a 16 KiB kernel's: the BO owns all of its last page, which a client view maps and the page attribute
+     * covers); the GPU sees only the first bytes of them (spans_). */
+    const size_t backing=NativeAdrenoCpuPageRound(bytes);
+    if(!backing)return kIOReturnBadArgument;
+    const uint64_t page=NativeAdrenoCpuPageBytes();
     uint64_t limit=UINT64_C(1)<<bits;
     IOOptionBits options=static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone);
     if(contiguous)options|=kIOMemoryPhysicallyContiguous;
-    descriptor_=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,options,bytes,(limit-1)&~UINT64_C(4095));
+    descriptor_=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,options,backing,(limit-1)&~(page-1));
     if(!descriptor_) {noteKernelFailure(1,kIOReturnNoMemory,bytes,bits,contiguous);return kIOReturnNoMemory;}
     status=descriptor_->prepare();
     if(status!=kIOReturnSuccess) {noteKernelFailure(2,status,bytes,bits,contiguous);descriptor_->release();descriptor_=nullptr;return status;}
     prepared_=true;bytes_=bytes;mapping_=descriptor_->getBytesNoCopy();
     status=kIOReturnUnsupported;
-    if(!mapping_ || ((uintptr_t)mapping_&4095) || bytes>UINTPTR_MAX-(uintptr_t)mapping_ ||
-        descriptor_->getLength()!=bytes)goto failed;
+    if(!mapping_ || ((uintptr_t)mapping_&(page-1)) || backing>UINTPTR_MAX-(uintptr_t)mapping_ ||
+        descriptor_->getLength()!=backing)goto failed;
     status=takeSegments(descriptor_,bytes,limit,contiguous);
     if(status!=kIOReturnSuccess)goto failed;
-    bzero(mapping_,bytes);
-    status=NativeAdrenoMaintainOwnedPages(mapping_,bytes,NativeAdrenoClean);
+    bzero(mapping_,backing);
+    status=NativeAdrenoMaintainOwnedPages(mapping_,backing,NativeAdrenoClean);
     if(status!=kIOReturnSuccess)goto failed;
     NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,bytes);
     noteOwned(spans_,span_count_,true);owned_=true;
@@ -640,9 +653,11 @@ IOReturn NativeAdrenoMemory::makeWriteCombined()
     if(pooled_)return write_combined_ && !quarantined_?kIOReturnSuccess:kIOReturnNotReady;   /* the chunk's attribute */
     if(!descriptor_ || system_ || imported_ || !prepared_ || quarantined_ || device_references_ || write_combined_ || !mapping_ || !span_count_)
         return kIOReturnNotReady;
-    IOReturn status=NativeAdrenoMaintainOwnedPages(mapping_,bytes_,NativeAdrenoCleanInvalidate);
+    /* The attribute changes for whole CPU pages (allocate()'s backing): no line of any of them stays behind. */
+    const size_t backing=NativeAdrenoCpuPageRound(bytes_);
+    IOReturn status=NativeAdrenoMaintainOwnedPages(mapping_,backing,NativeAdrenoCleanInvalidate);
     if(status)return status;
-    NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,bytes_);
+    NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,backing);
     status=NativeAdrenoSetPagesCacheMode(spans_,span_count_,true);
     if(status)return status;
     write_combined_=true;return kIOReturnSuccess;
@@ -686,7 +701,7 @@ IOReturn NativeAdrenoMemory::release()
          * of system memory maps its VM object, which keeps the pages until the view goes. */
         for(size_t i=0;i<span_count_ && i<64;++i) {
             char name[17]={};void *pmap=nullptr;uint64_t va=0;
-            if(native_pmap_user_mappings((ppnum_t)(spans_[i].physical>>12),&pmap,&va,name)) {
+            if(native_pmap_user_mappings((ppnum_t)(spans_[i].physical/NativeAdrenoCpuPageBytes()),&pmap,&va,name)) {
                 native_adreno_free_user_mapped[0]=native_adreno_free_user_mapped[0]+1;
                 native_adreno_free_user_mapped[1]=(uint32_t)(va>>12);
                 break;
@@ -711,7 +726,7 @@ IOReturn NativeAdrenoMemory::release()
     if(system_) {noteSystem(-(int64_t)bytes_,owner_pid_);system_=false;}
     if(import_noted_) {noteImport(-(int64_t)bytes_,owner_pid_);import_noted_=false;}
     if(borrowed_) {borrowed_=false;prepared_=false;}
-    if(pooled_) {poolGive(pool_chunk_,pool_offset_,bytes_);pooled_=false;prepared_=false;pool_chunk_=0;pool_offset_=0;}
+    if(pooled_) {poolGive(pool_chunk_,pool_offset_,NativeAdrenoCpuPageRound(bytes_));pooled_=false;prepared_=false;pool_chunk_=0;pool_offset_=0;}
     if(spans_)IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
     mapping_=nullptr;spans_=nullptr;bytes_=span_count_=span_capacity_=0;read_only_=false;owner_uncached_=false;synchronized_=false;
     return kIOReturnSuccess;

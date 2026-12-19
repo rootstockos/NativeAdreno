@@ -30,6 +30,10 @@ The GPU maps its own memory non-cacheable, so it sees what DRAM holds. User BOs 
 
 `native_adreno_bo_owners` and `native_adreno_bo_sizes` count the system BOs by allocating process and by size. `native_adreno_import_memory` and `native_adreno_import_owners` count the imported memory the driver keeps wired, in all and by importing process. `native_adreno_view_owners` counts the BO views each process maps; the VM bills a view to the mapping task by its size.
 
+## 16 KiB kernels
+
+The driver also runs on a kernel built with 16 KiB pages (UniXNU's hybrid mode, `CONFIG_XNU_ARM64_16K_PAGES`); the SMMU keeps its 4 KiB granule. `NativeAdrenoCpuPageBytes()` is the kernel's `PAGE_SIZE`. A BO's GPU spans, IOVAs, sizes and the ABI's page counts stay 4 KiB units, but every BO the driver owns (allocated or cut from the BO pool) holds whole CPU pages: the BO is zeroed and cleaned through the end of its last CPU page, page attributes are set per CPU page, and a client view, which maps whole CPU pages, reaches no other memory. The mailbox and the status page are a whole CPU page each. The CPU check accepts the kernel's own granule (TCR_EL1 TG0/TG1). The pool of DRAM outside the kernel's is 4 KiB-only: on a 16 KiB kernel no range is mapped, and its BOs come from the system.
+
 ## Pool of DRAM outside the kernel's
 
 A board whose kernel manages only a window of its DRAM registers the free runs outside that window with `native_adreno_pool_add(physical, bytes)`: whole pages, entirely outside `[gPhysBase, gPhysBase+gPhysSize)`, from any thread once IOKit runs, before or after the driver starts. A write-combined system BO then takes its pages from the pool instead of wiring the window's memory: one run that fits best, else the longest runs first, at most sixteen runs up to 1 MiB and one a 64 KiB above. Whatever the pool does not serve takes the descriptor path: no range, a BO that is not write-combined, a request above the client's physical address limit, not enough free pages, or free pages too scattered.

@@ -19,6 +19,27 @@ struct NativeAdrenoCpuState {
     uint64_t tcr,ttbr0,ttbr1,sctlr;
     uint64_t kernel_page_bytes,kernel_map_page_bytes;
 };
+/* The CPU's (the kernel VM's) page: 4096, or 16384 on a kernel built with 16 KiB pages (UniXNU's hybrid mode,
+ * CONFIG_XNU_ARM64_16K_PAGES). Only what the VM and the pmap see follows it: whole pages a BO owns, page attributes (one ppnum_t per
+ * CPU page), pages mapped into a task. The GPU's SMMU keeps its 4 KiB granule: spans, BO sizes, IOVAs and table pages stay 4 KiB
+ * units. The host checks model a 4 KiB kernel unless they define NATIVE_ADRENO_HOST_CPU_PAGE_BYTES. */
+#if defined(KERNEL)
+#include <mach/vm_param.h>
+inline size_t NativeAdrenoCpuPageBytes() {return PAGE_SIZE;}
+#else
+#ifndef NATIVE_ADRENO_HOST_CPU_PAGE_BYTES
+#define NATIVE_ADRENO_HOST_CPU_PAGE_BYTES 4096
+#endif
+inline size_t NativeAdrenoCpuPageBytes() {return NATIVE_ADRENO_HOST_CPU_PAGE_BYTES;}
+#endif
+/* Whole CPU pages covering bytes (0 when that overflows): what an owned BO of bytes takes from the VM. */
+inline size_t NativeAdrenoCpuPageRound(size_t bytes)
+{
+    const size_t page=NativeAdrenoCpuPageBytes();
+    return bytes>SIZE_MAX-(page-1)?0:(bytes+page-1)&~(page-1);
+}
+/* Whether this CPU runs the kernel's native page geometry (4 KiB, or 16 KiB on a 16 KiB kernel) for both translation regimes. The
+ * name is historical: a 16 KiB kernel passes too. */
 IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *);
 enum NativeAdrenoCacheOperation {NativeAdrenoClean,NativeAdrenoCleanInvalidate,NativeAdrenoInvalidate};
 IOReturn NativeAdrenoMaintainOwnedPages(void *,size_t,NativeAdrenoCacheOperation);
@@ -27,7 +48,9 @@ IOReturn NativeAdrenoMaintainOwnedPages(void *,size_t,NativeAdrenoCacheOperation
 IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,NativeAdrenoCacheOperation);
 /* Batched multi-span physical cache maintenance: coalesces up to 64 pages (256 KiB) per DSB/preemption quantum across disjoint spans. */
 IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,size_t offset,size_t bytes,NativeAdrenoCacheOperation);
-/* Every CPU mapping of the spans' pages becomes write-combined (true) or takes the default cacheable attribute again (false). */
+/* Every CPU mapping of the spans' pages becomes write-combined (true) or takes the default cacheable attribute again (false). The
+ * attribute is the CPU page's: each span starts on a CPU page and the caller owns the whole CPU page its 4 KiB-multiple end falls in
+ * (an owned BO's backing is whole CPU pages). The same holds for NativeAdrenoReassertWriteCombined. */
 IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *,size_t count,bool write_combined);
 /* int-100 found a write-combined BO's page back at the default (cacheable) attribute with dirty IB lines: XNU's view machinery sets a page's
  * attribute when it populates or tears down a device-pager view. Every page of the spans no longer write-combined is made so again (the pmap

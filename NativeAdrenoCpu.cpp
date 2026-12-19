@@ -31,13 +31,14 @@ void NativeAdrenoNotePhase(unsigned phase,size_t bytes)
 bool NativeAdrenoPagesUncached(const NativeAdrenoPhysicalSpan *spans,size_t count)
 {
     if(!spans || !count)return false;
+    /* The attribute is the CPU page's (a ppnum_t counts CPU pages): each CPU page a span touches, once. */
+    const uint64_t cpu=NativeAdrenoCpuPageBytes();
     for(size_t i=0;i<count;++i)
-        for(uint64_t offset=0;offset<spans[i].bytes;offset+=4096) {
-            const uint64_t page=spans[i].physical+offset;
+        for(uint64_t page=spans[i].physical&~(cpu-1);page<spans[i].physical+spans[i].bytes;page+=cpu) {
             /* Outside the kernel's DRAM (device memory such as the firmware framebuffer): never cached. */
             if(!kernelPage(page))continue;
             /* Write-combined, device, posted and real-time attributes all carry VM_MEM_NOT_CACHEABLE; write-through does not. */
-            if(!(pmap_cache_attributes((ppnum_t)(page>>12))&VM_MEM_NOT_CACHEABLE))return false;
+            if(!(pmap_cache_attributes((ppnum_t)(page/cpu))&VM_MEM_NOT_CACHEABLE))return false;
         }
     return true;
 }
@@ -63,8 +64,11 @@ IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
     out->kernel_page_bytes=page_size;
     out->kernel_map_page_bytes=vm_map_page_size(kernel_map);
     enable_preemption();
-    bool native=PAGE_SIZE==4096 && out->kernel_page_bytes==4096 && out->kernel_map_page_bytes==4096 &&
-        ((out->tcr>>14)&3)==0 && ((out->tcr>>30)&3)==2 &&
+    /* The granule of both regimes matches the kernel's page: TCR_EL1.TG0 (0 = 4 KiB, 2 = 16 KiB) and TG1 (2 = 4 KiB, 1 = 16 KiB). */
+    const uint64_t page=NativeAdrenoCpuPageBytes();
+    const bool sixteen=page==16384;
+    bool native=(page==4096 || sixteen) && out->kernel_page_bytes==page && out->kernel_map_page_bytes==page &&
+        ((out->tcr>>14)&3)==(sixteen?2u:0u) && ((out->tcr>>30)&3)==(sixteen?1u:2u) &&
         (out->sctlr&1) && (out->ttbr1&UINT64_C(0x0000fffffffff000));
     return native?kIOReturnSuccess:kIOReturnUnsupported;
 }
@@ -266,6 +270,15 @@ IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans
     noteMaintenance(began,bytes);
     return kIOReturnSuccess;
 }
+/* A span of the attribute calls: it starts on a CPU page, and its last CPU page (the caller owns all of it) is
+ * span.physical+cpuSpanBytes-cpu. On a 4 KiB kernel that is the span itself. */
+static uint64_t cpuSpanBytes(const NativeAdrenoPhysicalSpan &span,uint64_t cpu)
+{
+    if(!span.bytes || (span.physical&(cpu-1)) || (span.bytes&4095) || span.bytes>UINT64_MAX-cpu || span.physical>UINT64_MAX-cpu-span.bytes)
+        return 0;
+    const uint64_t bytes=(span.bytes+cpu-1)&~(cpu-1);
+    return kernelPage(span.physical) && kernelPage(span.physical+bytes-cpu)?bytes:0;
+}
 /* A user BO's pages become Normal non-cacheable (write-combined) for every CPU mapping the pmap tracks: the kernel's own mapping and each
  * client view. The views did not get the cache mode their mapping asked for (int-070: Turnip's write-combine view left IB words in a CPU
  * cache line), but they do take the page's own attribute. That is the Linux msm model for its WC BOs: CPU writes reach DRAM, the GPU's
@@ -275,16 +288,18 @@ IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans
 IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,size_t count,bool write_combined)
 {
     if(!spans || !count)return kIOReturnBadArgument;
+    const uint64_t cpu=NativeAdrenoCpuPageBytes();
     uint64_t pages=0;
     for(size_t i=0;i<count;++i) {
-        const NativeAdrenoPhysicalSpan &span=spans[i];
-        if(!span.bytes || ((span.physical|span.bytes)&4095) || span.physical>UINT64_MAX-span.bytes ||
-            !kernelPage(span.physical) || !kernelPage(span.physical+span.bytes-4096))return kIOReturnBadArgument;
-        pages+=span.bytes/4096;
+        const uint64_t bytes=cpuSpanBytes(spans[i],cpu);
+        if(!bytes)return kIOReturnBadArgument;
+        pages+=bytes/cpu;
     }
-    for(size_t i=0;i<count;++i)
-        for(uint64_t offset=0;offset<spans[i].bytes;offset+=4096)
-            pmap_set_cache_attributes((ppnum_t)((spans[i].physical+offset)>>12),write_combined?VM_WIMG_WCOMB:VM_WIMG_USE_DEFAULT);
+    for(size_t i=0;i<count;++i) {
+        const uint64_t bytes=cpuSpanBytes(spans[i],cpu);
+        for(uint64_t offset=0;offset<bytes;offset+=cpu)
+            pmap_set_cache_attributes((ppnum_t)((spans[i].physical+offset)/cpu),write_combined?VM_WIMG_WCOMB:VM_WIMG_USE_DEFAULT);
+    }
     if(write_combined)__atomic_fetch_add(&native_adreno_cache_stats[4],pages,__ATOMIC_RELAXED);
     else __atomic_fetch_sub(&native_adreno_cache_stats[4],pages,__ATOMIC_RELAXED);
     return kIOReturnSuccess;
@@ -293,12 +308,13 @@ IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans
 {
     if(!spans || !count || !reset)return kIOReturnBadArgument;
     const uint64_t began=mach_absolute_time();
+    const uint64_t cpu=NativeAdrenoCpuPageBytes();
     for(size_t i=0;i<count;++i) {
         const NativeAdrenoPhysicalSpan &span=spans[i];
-        if(!span.bytes || ((span.physical|span.bytes)&4095) || span.physical>UINT64_MAX-span.bytes ||
-            !kernelPage(span.physical) || !kernelPage(span.physical+span.bytes-4096))return kIOReturnBadArgument;
-        for(uint64_t offset=0;offset<span.bytes;offset+=4096) {
-            const ppnum_t pn=(ppnum_t)((span.physical+offset)>>12);
+        const uint64_t bytes=cpuSpanBytes(span,cpu);
+        if(!bytes)return kIOReturnBadArgument;
+        for(uint64_t offset=0;offset<bytes;offset+=cpu) {
+            const ppnum_t pn=(ppnum_t)((span.physical+offset)/cpu);
             /* From the default attribute the pmap also cleans and invalidates the page (pmap_sync_wimg), so lines a cacheable view
              * dirtied reach DRAM before the GPU reads it. */
             if((pmap_cache_attributes(pn)&VM_WIMG_MASK)!=VM_WIMG_WCOMB) {pmap_set_cache_attributes(pn,VM_WIMG_WCOMB);++*reset;}
@@ -312,6 +328,9 @@ IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans
  * range's "mapping" is the range's physical address, and each scrub maps just the run it fills for the time it takes. */
 void *NativeAdrenoPoolMapRange(uint64_t physical,size_t bytes,void **owner)
 {
+    /* The grant pool cuts, views and recycles its ranges in 4 KiB runs: a client view of a run on a 16 KiB kernel would map the
+     * neighbouring grants of its CPU page too. No range there; system BOs serve instead. */
+    if(NativeAdrenoCpuPageBytes()!=4096)return nullptr;
     if(!owner || !physical || !bytes || ((physical|bytes)&4095))return nullptr;
     *owner=nullptr;
     return reinterpret_cast<void *>(physical);

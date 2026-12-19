@@ -823,12 +823,14 @@ bool AGXDeviceUserClient::mount(bool kernel)
     if(space && g.context->destroyVm(space)) {}
     /* The mailbox page and its poller serve the render server's connection only. */
     if(ok && server && row_==0) {
+        /* A whole CPU page: the client maps all of it, and on a 16 KiB kernel a 4 KiB buffer could share its page with other kernel data. */
+        const size_t mailboxBytes=NativeAdrenoCpuPageBytes();
         if(!gMailbox) {
-            gMailbox=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,4096,4096);
-            if(gMailbox) {gMailboxWords=static_cast<volatile uint32_t *>(gMailbox->getBytesNoCopy());memset(const_cast<uint32_t *>(gMailboxWords),0,4096);}
+            gMailbox=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,mailboxBytes,mailboxBytes);
+            if(gMailbox) {gMailboxWords=static_cast<volatile uint32_t *>(gMailbox->getBytesNoCopy());if(gMailboxWords)memset(const_cast<uint32_t *>(gMailboxWords),0,mailboxBytes);}
         }
         if(gMailboxWords) {
-            memset(const_cast<uint32_t *>(gMailboxWords),0,4096);
+            memset(const_cast<uint32_t *>(gMailboxWords),0,mailboxBytes);
             gMailboxWords[0]=NativeAdrenoMailboxMagic;
             if(!gPollerStarted) {
                 thread_t thread=nullptr;
@@ -2083,11 +2085,13 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
         PE_parse_boot_argn("gpu-status-page",&status_page,sizeof status_page);
         gStatusPageEnabled=status_page!=0;
         if(gStatusPageEnabled && !gStatusPage) {
-            gStatusPage=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,4096,4096);
+            /* A whole CPU page, for the reason the mailbox is one: every client maps it. */
+            const size_t statusPageBytes=NativeAdrenoCpuPageBytes();
+            gStatusPage=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,statusPageBytes,statusPageBytes);
             if(gStatusPage) {
                 void *bytes=gStatusPage->getBytesNoCopy();
                 if(bytes) {
-                    memset(bytes,0,4096);
+                    memset(bytes,0,statusPageBytes);
                     gStatusLine=static_cast<NativeAdrenoSharedStatus *>(bytes);
                     gStatusLine->magic=NativeAdrenoStatusPageMagic;
                     gStatusLine->version=NativeAdrenoStatusPageVer;
