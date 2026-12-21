@@ -37,6 +37,7 @@ extern "C" int proc_selfpid(void);
 /* Provided by the sheng scheduler patch. The kernel is linked statically, where an undefined weak_import symbol still
    fails the link, so boards without that patch get this weak no-op and the patch's strong definition wins on sheng. */
 extern "C" __attribute__((weak)) void sheng_sched_note_gpu_client_thread(void) {}
+extern "C" uint64_t (*native_adreno_vm_now_us)(void);   /* NativeAdrenoVm.cpp: the board clock the maintenance timers use */
 /* Submission callers hold g.lock. Keep the first failures outside the rolling
  * trace so a later snapshot still identifies the rejected IB. */
 extern "C" {
@@ -409,10 +410,12 @@ void fencePass(bool periodic)
         native_adreno_retire_unlocked[0]=native_adreno_retire_unlocked[0]+1;
         native_adreno_retire_unlocked[1]=native_adreno_retire_unlocked[1]+batch.acquire_count;
         IOLockUnlock(g.lock);
+        const uint64_t acquire_began=native_adreno_vm_now_us?native_adreno_vm_now_us():0;
         for(size_t i=0;i<batch.acquire_count;++i) {
             auto &it=batch.acquires[i];
             it.status=it.memory->acquireDeviceWrites(it.offset,it.bytes,NativeAdrenoPhaseComplete);
         }
+        if(acquire_began)native_adreno_maint_note(NativeAdrenoMaintUnlocked,native_adreno_vm_now_us()-acquire_began,(uint32_t)batch.acquire_count);
         IOLockLock(g.lock);
         (void)g.submit->finishRetireCompleted(batch);
         publishSharedStatus();

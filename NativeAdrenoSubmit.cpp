@@ -62,6 +62,15 @@ extern "C" {volatile uint32_t native_adreno_stall_ring[10];}
  * totals (NativeAdrenoUserClient.cpp), [32] the long-job captures so far, then the capture (captureLongJob) and the totals per process
  * (NativeAdrenoSubmit.h has the layout). */
 extern "C" {volatile uint32_t *native_adreno_perf;}
+extern "C" void native_adreno_maint_note(unsigned row,uint64_t us,uint32_t extra)
+{
+    if(!native_adreno_perf || row>=NativeAdrenoMaintRows)return;
+    volatile uint32_t *r=native_adreno_perf+NativeAdrenoPerfMaintAt+row*NativeAdrenoMaintRowWords;
+    const uint32_t u=us>0xffffffffull?0xffffffffu:(uint32_t)us;
+    r[0]=r[0]+1;r[1]=r[1]+u;
+    if(u>r[2])r[2]=u;
+    r[3]=r[3]+extra;
+}
 extern "C" {volatile uint32_t native_adreno_switch_timeout[2][30];volatile uint32_t native_adreno_switch_timeouts;volatile uint32_t native_adreno_preempt_nudges;}
 /* 16 words of the IB at start, from 12 dwords before the dword the thread has reached (size minus what remains). */
 static void peekIb(const NativeAdrenoVm *vm,uint64_t start,uint32_t size,uint32_t remaining,volatile uint32_t *slot)

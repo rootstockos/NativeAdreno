@@ -81,6 +81,12 @@ extern "C" volatile uint32_t native_adreno_impw_seed_skip;
  *        22 opt_a1_submit_skipped, 23 opt_a1_complete_skipped,
  *        24 p0b1_seed_skip_calls, 25 p0b1_seed_skip_kib. */
 extern "C" volatile uint64_t native_adreno_obs3_stats[2][26];
+/* Cache-maintenance cost by path (native_adreno_perf from NativeAdrenoPerfMaintAt, NativeAdrenoSubmit.cpp): rows of calls, us, the
+ * slowest call's us and an extra count, for 0 submit scoped (complete manifest), 1 submit full (every mapping the VM tracks), 2 retire
+ * scoped, 3 retire full (extra: jobs), 4 the batched acquires done outside the lock (extra: items). */
+enum : unsigned {NativeAdrenoMaintSubmitScoped=0,NativeAdrenoMaintSubmitFull=1,NativeAdrenoMaintRetireScoped=2,NativeAdrenoMaintRetireFull=3,
+    NativeAdrenoMaintUnlocked=4,NativeAdrenoMaintRows=5,NativeAdrenoMaintRowWords=4};
+extern "C" void native_adreno_maint_note(unsigned row,uint64_t us,uint32_t extra);
 struct NativeAdrenoManifestEntry {
     uint64_t vm_handle;
     uint32_t offset_pages;

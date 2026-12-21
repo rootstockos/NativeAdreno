@@ -91,14 +91,15 @@ struct NativeAdrenoSubmitStats {
  * dispatched 1024-thread groups (NativeMetal SetMetadata CSFN): a count, then NativeAdrenoPerfCs rows of the pid and the 16 words sent;
  * then the long job's compute shader: SP_CS_BASE lo/hi, SP_CS_INSTR_SIZE, words read, then its words (up to NativeAdrenoPerfShaderMax);
  * last the most BO view memory per process name (NativeAdrenoPublish.cpp noteViewMapped): 16 rows of 5 words of name, peak KiB, views
- * at that peak, the largest single view in KiB. */
+ * at that peak, the largest single view in KiB; then the cache-maintenance rows by path (NativeAdrenoVm.h native_adreno_maint_note). */
 enum : uint32_t {NativeAdrenoPerfLongIbAt=33,NativeAdrenoPerfIb1Max=1024,NativeAdrenoPerfIb2Max=256,
     NativeAdrenoPerfLongIb=5+NativeAdrenoPerfIb1Max+2+NativeAdrenoPerfIb2Max,
     NativeAdrenoPerfProcsAt=NativeAdrenoPerfLongIbAt+NativeAdrenoPerfLongIb,NativeAdrenoPerfProcs=8,NativeAdrenoPerfProcWords=54,
     NativeAdrenoPerfCsAt=NativeAdrenoPerfProcsAt+NativeAdrenoPerfProcs*NativeAdrenoPerfProcWords,NativeAdrenoPerfCs=8,NativeAdrenoPerfCsWords=17,
     NativeAdrenoPerfShaderAt=NativeAdrenoPerfCsAt+1+NativeAdrenoPerfCs*NativeAdrenoPerfCsWords,NativeAdrenoPerfShaderMax=1024,
     NativeAdrenoPerfViewsAt=NativeAdrenoPerfShaderAt+4+NativeAdrenoPerfShaderMax,NativeAdrenoPerfViews=16,NativeAdrenoPerfViewWords=8,
-    NativeAdrenoPerfWords=NativeAdrenoPerfViewsAt+NativeAdrenoPerfViews*NativeAdrenoPerfViewWords};
+    NativeAdrenoPerfMaintAt=NativeAdrenoPerfViewsAt+NativeAdrenoPerfViews*NativeAdrenoPerfViewWords,
+    NativeAdrenoPerfWords=NativeAdrenoPerfMaintAt+NativeAdrenoMaintRows*NativeAdrenoMaintRowWords};
 class NativeAdrenoSubmit final {
 public:
     /* Everything the switch needs beyond the rings: the GPU's register window for the trigger registers, the GPU addresses of

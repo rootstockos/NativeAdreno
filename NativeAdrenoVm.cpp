@@ -102,6 +102,18 @@ extern "C" {uint64_t (*native_adreno_vm_now_us)(void)=nullptr;volatile uint64_t 
 /* {count, us, spans} per kind: 0 map of driver memory, 1 import map without the alias pass, 2 import map with it, 3 unmap dropping its
  * pages from the TLB one by one, 4 unmap invalidating the ASID. */
 extern "C" {volatile uint64_t native_adreno_vm_kind_us[5][3];}
+/* NativeAdrenoSubmit.cpp has the real one (it owns native_adreno_perf); this no-op keeps the VM's host tests linking without it, and no
+ * new __DATA (the kernel's has no room). */
+extern "C" __attribute__((weak)) void native_adreno_maint_note(unsigned,uint64_t,uint32_t) {}
+namespace {
+/* One cache-maintenance pass's time, noted when it goes out of scope (native_adreno_maint_note). */
+struct MaintClock {
+    unsigned row;uint32_t extra;
+    const uint64_t began=native_adreno_vm_now_us?native_adreno_vm_now_us():0;
+    explicit MaintClock(unsigned r,uint32_t e=1):row(r),extra(e) {}
+    ~MaintClock() {if(began)native_adreno_maint_note(row,native_adreno_vm_now_us()-began,extra);}
+};
+}
 namespace {
 struct PhaseClock {
     uint64_t last=native_adreno_vm_now_us?native_adreno_vm_now_us():0,began=last;
@@ -691,6 +703,7 @@ bool NativeAdrenoVm::maintainScopedEnabled() const
 }
 IOReturn NativeAdrenoVm::acquireImported(const uint64_t *retiring_vm_next,size_t retiring_count)
 {
+    MaintClock clock(NativeAdrenoMaintRetireFull,retiring_count?(uint32_t)retiring_count:1u);
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     auto decFor=[&](const Mapping &m) -> uint32_t {
         if(!retiring_vm_next || !retiring_count)return 1u;
@@ -727,7 +740,9 @@ IOReturn NativeAdrenoVm::acquireImported(const uint64_t *retiring_vm_next,size_t
 }
 IOReturn NativeAdrenoVm::publishMappedScoped(const NativeAdrenoSubmitManifest *resolved,bool is_ws)
 {
-    if(!resolved || !resolved->complete || !maintainScoped())return publishMapped();
+    const bool scoped=resolved && resolved->complete && maintainScoped();
+    MaintClock clock(scoped?NativeAdrenoMaintSubmitScoped:NativeAdrenoMaintSubmitFull);
+    if(!scoped)return publishMapped();
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     sync();
     native_adreno_maint_walk[0]=native_adreno_maint_walk[0]+1;
@@ -824,6 +839,7 @@ IOReturn NativeAdrenoVm::publishMappedScoped(const NativeAdrenoSubmitManifest *r
 IOReturn NativeAdrenoVm::acquireImportedScoped(const NativeAdrenoSubmitManifest &manifest,bool is_ws)
 {
     if(!manifest.complete || !maintainScoped())return acquireImported();
+    MaintClock clock(NativeAdrenoMaintRetireScoped);
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     sync();
     native_adreno_maint_walk[3]=native_adreno_maint_walk[3]+1;
@@ -903,6 +919,7 @@ NativeAdrenoVm::AcquireCollect NativeAdrenoVm::collectAcquireScoped(const Native
     if(!out || !count || *count>capacity)return AcquireCollect::Error;
     if(!attached_ || poisoned_)return AcquireCollect::Error;
     if(!manifest.complete || !maintainScoped())return AcquireCollect::Error;
+    MaintClock clock(NativeAdrenoMaintRetireScoped);
     sync();
     const size_t start=*count;
     size_t local=0;
@@ -962,6 +979,7 @@ NativeAdrenoVm::AcquireCollect NativeAdrenoVm::collectAcquireFallback(uint64_t v
 {
     if(!out || !count || *count>capacity)return AcquireCollect::Error;
     if(!attached_ || poisoned_)return AcquireCollect::Error;
+    MaintClock clock(NativeAdrenoMaintRetireFull);
     sync();
     const size_t start=*count;
     size_t local=0;
