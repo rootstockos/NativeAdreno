@@ -46,6 +46,26 @@ int main()
     CHECK(!d.allocatePooled(1u<<20,40,1u<<20,true) && d.pooled() && native_adreno_pool_stats[3]==1 && native_adreno_pool_stats[4]==1);
     CHECK(d.allocatePooled(4096,40,4096,true)==kIOReturnBusy);   /* an allocated object refuses a second allocation */
     CHECK(!d.release() && native_adreno_pool_stats[3]==0 && native_adreno_pool_stats[1]==4);
+    /* Another holder of a BO's pages: the extent returns after the BO's release and the last drop, whichever comes last. */
+    {
+        CHECK(!a.poolShare());
+        CHECK(!a.allocatePooled(1u<<20,40,1u<<20,true));
+        void *share=a.poolShare();uint64_t pages[3]={};
+        CHECK(share && NativeAdrenoMemory::sharePages(share,pages,3)==3 && pages[0]==a.spans()[0].physical && pages[2]==pages[0]+8192);
+        CHECK(!a.release() && !b.allocatePooled(1u<<20,40,1u<<20,true));   /* named, never held: nothing waits */
+        share=b.poolShare();CHECK(NativeAdrenoMemory::shareHold(share) && b.poolShare()==share && NativeAdrenoMemory::shareHold(share));
+        NativeAdrenoMemory::shareDrop(share);
+        CHECK(!b.release() && a.allocatePooled(4096,40,4096,true)==kIOReturnNoSpace);
+        NativeAdrenoMemory::shareDrop(share);
+        CHECK(!a.allocatePooled(1u<<20,40,1u<<20,true));
+        share=a.poolShare();CHECK(NativeAdrenoMemory::shareHold(share));NativeAdrenoMemory::shareDrop(share);   /* dropped before the release */
+        CHECK(!a.release() && native_adreno_pool_stats[3]==0);
+        for(unsigned i=0;i<40;++i) {   /* entries are used again */
+            CHECK(!a.allocatePooled(4096,40,4096,true));share=a.poolShare();CHECK(share && NativeAdrenoMemory::shareHold(share) && !a.release());
+            NativeAdrenoMemory::shareDrop(share);
+        }
+        CHECK(!a.allocatePooled(1u<<20,40,1u<<20,true) && !a.release());
+    }
     /* A second chunk reserved later takes the attribute as it is made; at most 8. */
     CHECK(NativeAdrenoMemory::reservePool(40,64u<<10)==kIOReturnSuccess && attribute_calls==2 && native_adreno_pool_stats[7]==2);
     for(unsigned i=2;i<8;++i)CHECK(NativeAdrenoMemory::reservePool(40,64u<<10)==kIOReturnSuccess);

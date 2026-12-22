@@ -158,6 +158,7 @@ public:
     IOReturn createQueue(NativeAdrenoAbiQueueReply *);
     IOReturn closeQueue(const NativeAdrenoAbiQueue *);
     IOReturn setMetadata(const NativeAdrenoAbiMetadata *);
+    IOReturn scanTwin(const NativeAdrenoAbiMetadata *);
     IOReturn getMetadata(const NativeAdrenoAbiMetadata *,NativeAdrenoAbiMetadata *);
     IOReturn waitFence(const NativeAdrenoAbiWaitFence *,const NativeAdrenoRingClock *);
     /* One external-method entry: exact record sizes are required, unknown
