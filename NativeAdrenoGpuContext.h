@@ -103,7 +103,7 @@ public:
     /* msm's handling of a GPU context fault before a restart (arm_smmu_context_fault, then msm_iommu_resume_translation with terminate):
      * a stalled transaction (FSR.SS) is terminated through CB_RESUME and the latched FSR written back. out[] = FSR, FAR lo, FAR hi,
      * FSYNR0 as found; FSR (its fault bits) 0 when no fault was latched. */
-    IOReturn endFault(uint32_t out[4]);
+    IOReturn endFault(uint32_t out[4],uint32_t *block=nullptr);   /* block: FSYNR1 */
     /* A fault is latched in the bank (FSR's fault bits). Reads one register, clears nothing. */
     bool faultLatched() const;
     /* The bank's TTBR0 as the SMMU holds it now. */

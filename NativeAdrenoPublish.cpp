@@ -34,6 +34,7 @@
 #include "NativeGpuTrace.inc"
 
 extern "C" void proc_selfname(char *, int);
+extern "C" void proc_name(int, char *, int);
 extern "C" int proc_selfpid(void);
 /* Provided by the sheng scheduler patch. The kernel is linked statically, where an undefined weak_import symbol still
    fails the link, so boards without that patch get this weak no-op and the patch's strong definition wins on sheng. */
@@ -476,13 +477,29 @@ static void recoveryLine(const char *text)
     native_gpu_trace_record(GpuTraceProblem,0,values,12);
 }
 static NativeAdrenoFaultLog gFaults;
-static void countFault(const uint32_t fault[4])
+static void countFault(const uint32_t fault[4],uint32_t block=0)
 {
     const uint64_t now=g.clock.now_us?g.clock.now_us(g.clock.cookie):0;
-    if(gFaults.count(fault,now))gFaults.copy(native_adreno_faults);
+    if(gFaults.count(fault,now,block))gFaults.copy(native_adreno_faults);
 }
-/* One look at the context bank per hang check period, after the check. reported: this check found a hang and wrote its report, so the
- * fault is no longer needed there. */
+/* "fence process[pid] rN xIBS": the jobs that can have caused the fault that is latched now. "running" may not have started. */
+static void faultJobs(char *text,size_t bytes)
+{
+    NativeAdrenoSubmit::FaultSuspect jobs[4];
+    const size_t count=g.submit->faultSuspects(jobs,4);
+    size_t used=0;
+    text[0]=0;
+    for(size_t i=0;i<count && i<4 && used<bytes;++i) {
+        char name[20]={};
+        proc_name(jobs[i].owner,name,sizeof name);
+        used+=(size_t)snprintf(text+used,bytes-used,"%s%u %s[%d] r%u x%u%s",i?", ":"",jobs[i].fence,name,jobs[i].owner,jobs[i].ring,jobs[i].ibs,
+            jobs[i].done?"":" running");
+    }
+    if(count>4 && used<bytes)snprintf(text+used,bytes-used,", %u more",(unsigned)count-4);
+}
+/* One look at the context bank: per hang check period, after the check, and before finished jobs are released (setFaultLook), which is one
+ * register read as long as nothing is latched. reported: this check found a hang and wrote its report, so the fault is no longer needed
+ * there. */
 static void faultLook(bool reported)
 {
     if(!g.context || !g.submit)return;
@@ -493,14 +510,16 @@ static void faultLook(bool reported)
         if(!gFaults.waiting()) {
             uint64_t table=0;
             (void)g.context->readTtbr0(&table);
-            gFaults.sight(issued,g.submit->ownerOfTable(table));
+            char jobs[200];
+            faultJobs(jobs,sizeof jobs);
+            gFaults.sight(issued,g.submit->ownerOfTable(table),jobs);
         }
         if(reported || !known || gFaults.due(retired)) {
-            uint32_t fault[4]={};
-            if(!g.context->endFault(fault))countFault(fault);
+            uint32_t fault[4]={},block=0;
+            if(!g.context->endFault(fault,&block))countFault(fault,block);
         }
     }
-    char text[160];
+    char text[400];
     if(gFaults.line(text,sizeof text,now))IOLog("[gpu fault] %s\n",text);
 }
 /* The board's GPU restart (a6xx_recover's reset and hw_init), installed before or after publication. */
@@ -2119,6 +2138,7 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
             [](void *cookie,uint64_t ttbr0)->IOReturn {return static_cast<NativeAdrenoGpuContext *>(cookie)->writeTtbr0(ttbr0);},g.context);
     }
     native_adreno_cp_aperture[3]=submit->tableMode();
+    if(g.context)submit->setFaultLook([] {faultLook(false);});
     {
         unsigned status_page=1;
         PE_parse_boot_argn("gpu-status-page",&status_page,sizeof status_page);

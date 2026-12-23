@@ -776,6 +776,27 @@ bool NativeAdrenoSubmit::fencePending(uint32_t fence)
     if(!r || r->poisoned() || fence>r->lastSubmitted() || r->fenceValue(&done))return false;
     return done<fence;
 }
+size_t NativeAdrenoSubmit::faultSuspects(FaultSuspect *out,size_t room)
+{
+    size_t count=0;
+    if(!attached_ || poisoned_)return 0;
+    const Job *running[2]={};
+    auto add=[&](const Job &job,bool done) {
+        size_t at=count<room?count:room;
+        ++count;
+        while(at && (int32_t)(out[at-1].fence-job.fence)>0) {if(at<room)out[at]=out[at-1];--at;}
+        if(at<room)out[at]={job.fence,job.owner,(uint32_t)(job.word_count/4),job.ring,done};
+    };
+    for(const auto &job:jobs_) {
+        if(!job.active)continue;
+        NativeAdrenoRing *const r=ringOfFence(job.fence);
+        if(r && r->observeFence(job.fence,nullptr,0,nullptr)==NativeAdrenoRingFenceComplete) {add(job,true);continue;}
+        const Job *&first=running[job.ring<2?job.ring:0];
+        if(!first || (int32_t)(job.fence-first->fence)<0)first=&job;
+    }
+    for(const Job *job:running)if(job)add(*job,false);
+    return count;
+}
 IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRing *low,const PreemptSetup &setup,bool on)
 {
     if(!attached_ || poisoned_)return kIOReturnNotReady;
@@ -1426,6 +1447,7 @@ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *cl
         noteStall(observed,clock,fence);
         return kIOReturnTimeout;
     }
+    if(fault_look_)fault_look_();
     IOReturn status=release(*job);
     if(status)return status;
     ++stats_.completed;
@@ -1457,6 +1479,7 @@ IOReturn NativeAdrenoSubmit::waitRange(uint64_t first,uint64_t count,const Nativ
 IOReturn NativeAdrenoSubmit::retireCompleted(bool skip_acquire_jobs)
 {
     if(!attached_ || poisoned_)return kIOReturnNotReady;
+    if(fault_look_)fault_look_();
     /* Batch consecutive completed fallback (full-VM) jobs on the same VM into a single
      * acquireImported() pass while keeping scoped manifest jobs on their minimal per-job path. */
     Job *fallback[8];
@@ -1544,6 +1567,7 @@ IOReturn NativeAdrenoSubmit::beginRetireCompleted(RetireBatch *batch)
     if(!batch)return kIOReturnBadArgument;
     *batch={};
     if(!attached_ || poisoned_)return kIOReturnNotReady;
+    if(fault_look_)fault_look_();
     bool ring_blocked[2]={false,false};
     for(const auto &job:jobs_)if(job.active && job.retiring)ring_blocked[job.ring<2?job.ring:0]=true;
     bool visited_blocked=false;

@@ -236,6 +236,7 @@ private:
     void noteStall(uint32_t observed,const NativeAdrenoRingClock *clock,uint32_t waited);
     /* A retired job's GPU time into native_adreno_job_time and the two job tables (stamped: NativeAdrenoRing::timeline's status). */
     void noteJobTime(const Job &job,uint32_t stamped,uint64_t start,uint64_t end);
+    void (*fault_look_)()=nullptr;
     /* noteStall's CP snapshot (native_adreno_stall, _stall_mem, _stall_ring), taken before the first stage acts. */
     void snapshot(uint32_t next,uint32_t waited,uint64_t now,uint64_t pending,NativeAdrenoRing *stalled);
     uint32_t stall_begin_cp_[6]{};   /* the CP's progress at the stalled fence's first timed-out wait */
@@ -276,6 +277,12 @@ public:
     bool preemptIrq();
     /* Global completed prefix for scanout: later completions on another ring cannot skip pending work. */
     bool fenceProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings=nullptr);
+    /* The jobs that can have caused a fault that was not latched at the last look: those the CP has finished and that are not released
+     * yet, and the oldest unfinished one of each ring, which may run already. Oldest fence first; returns how many there are, also
+     * beyond room. look() runs before any finished job is released, so none of them is missing. */
+    struct FaultSuspect {uint32_t fence;int32_t owner;uint32_t ibs;uint8_t ring;bool done;};
+    size_t faultSuspects(FaultSuspect *out,size_t room);
+    void setFaultLook(void (*look)()) {fault_look_=look;}
     /* OPT-E1: global progress plus per-ring highest pending producer fence for a scanout surface
      * identified by physical pages (first_pa, mid_pa, last_pa). Falls back conservatively on any
      * job with !writes_complete or zero first_pa. */

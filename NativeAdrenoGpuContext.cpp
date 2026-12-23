@@ -231,8 +231,9 @@ IOReturn NativeAdrenoGpuContext::clearFault(uint32_t fsr,uint32_t far[3])
     return kIOReturnSuccess;
 }
 extern "C" {extern volatile uint32_t native_adreno_global_fault[4];}
-IOReturn NativeAdrenoGpuContext::endFault(uint32_t out[4])
+IOReturn NativeAdrenoGpuContext::endFault(uint32_t out[4],uint32_t *block)
 {
+    if(block)*block=0;
     if(!out || !ready_)return kIOReturnBadArgument;
     out[0]=out[1]=out[2]=out[3]=0;
     const ArmSmmu4KIo *io=smmu_.ioHandle();
@@ -252,6 +253,7 @@ IOReturn NativeAdrenoGpuContext::endFault(uint32_t out[4])
     if(!out[0])return kIOReturnSuccess;
     if(io->read32(io->cookie,(size_t)offset+0x60,&out[1]) || io->read32(io->cookie,(size_t)offset+0x64,&out[2]) ||
         io->read32(io->cookie,(size_t)offset+0x68,&out[3]))return kIOReturnIOError;
+    if(block && io->read32(io->cookie,(size_t)offset+0x6c,block))return kIOReturnIOError;   /* FSYNR1 */
     /* CB_RESUME (0x08) bit 0 TnR: terminate the stalled transaction; the GPU sees an error response instead of waiting forever. */
     if((out[0]&(1u<<30)) && io->write32(io->cookie,(size_t)offset+0x08,1))return kIOReturnIOError;
     if(io->write32(io->cookie,(size_t)offset+0x58,out[0]) || io->barrier(io->cookie))return kIOReturnIOError;

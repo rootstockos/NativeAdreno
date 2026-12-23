@@ -44,7 +44,7 @@ static int write32(void *,size_t at,uint32_t v)
 }
 static int write64(void *,size_t at,uint64_t v){CHECK(at%8==0 && at<=SMMU_BYTES-8);std::memcpy(mmio+at/4,&v,8);return 0;}
 static int barrier(void *){return 0;}
-static void noteRead(size_t at) {if(at>=0x20000 && ((at&0xfff)==0x60 || (at&0xfff)==0x64 || (at&0xfff)==0x68))fault_reads.push_back(at);}
+static void noteRead(size_t at) {if(at>=0x20000 && ((at&0xfff)==0x60 || (at&0xfff)==0x64 || (at&0xfff)==0x68 || (at&0xfff)==0x6c))fault_reads.push_back(at);}
 /* How many of the calls from `first` on were made on one of the context's buffers, and with which operation. */
 static unsigned onBuffers(const NativeAdrenoGpuContext &context,size_t first,unsigned op)
 {
@@ -121,10 +121,11 @@ int main()
         mmio[(cb+0x58)/4]=0x400;
         uint32_t fault[4]={};
         CHECK(!context.faultLatched() && context.endFault(fault)==kIOReturnSuccess && !fault[0]);
-        mmio[(cb+0x58)/4]=0x80000408;mmio[(cb+0x60)/4]=0x200000;mmio[(cb+0x64)/4]=0;mmio[(cb+0x68)/4]=0x13;
+        mmio[(cb+0x58)/4]=0x80000408;mmio[(cb+0x60)/4]=0x200000;mmio[(cb+0x64)/4]=0;mmio[(cb+0x68)/4]=0x13;mmio[(cb+0x6c)/4]=0x103;
+        uint32_t block=1;
         CHECK(context.faultLatched() && context.faultLatched() && mmio[(cb+0x58)/4]==0x80000408);
         fault_reads.clear();clears=0;
-        CHECK(context.endFault(fault)==kIOReturnSuccess && clears==1 && reads_at_clear==3);
+        CHECK(context.endFault(fault,&block)==kIOReturnSuccess && clears==1 && reads_at_clear==4 && block==0x103);
         CHECK(fault[0]==0x80000008 && fault[1]==0x200000 && !fault[2] && fault[3]==0x13 && !context.faultLatched());
         std::puts("PASS: a latched fault is read whole, then cleared");
     }

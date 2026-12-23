@@ -506,10 +506,19 @@ int main()
         CHECK(p.submit.fencePending(running) && p.submit.fencePending(first));
         fencemem[0]=p.ring.writePointer();fencemem[1]=running;
         CHECK(!p.submit.fencePending(running) && p.submit.fencePending(first));   /* written, not yet retired */
+        {   /* What can have caused a fault now: the high ring's finished job and the low ring's oldest, not the ones released before. */
+            NativeAdrenoSubmit::FaultSuspect s[2]={};
+            CHECK(p.submit.faultSuspects(s,2)==2 && s[0].fence==first && !s[0].done && s[0].ring==1 && s[1].fence==running && s[1].done && s[1].ring==0);
+            CHECK(p.submit.faultSuspects(s,1)==2 && s[0].fence==first && p.submit.faultSuspects(nullptr,0)==2);
+        }
+        /* The look comes while the finished job is still there. */
+        static NativeAdrenoSubmit *looked;static size_t at_look;static unsigned looks;looked=&p.submit;at_look=0;looks=0;
+        p.submit.setFaultLook([] {at_look=looked->faultSuspects(nullptr,0);++looks;});
         CHECK(p.submit.wait(running,&ringclock,0)==0 && !p.submit.fencePending(running) && p.submit.outstanding()==1);second=running;
+        CHECK(looks==1 && at_look==2 && p.submit.faultSuspects(nullptr,0)==1);
         cp.regs[0x08a0]=0x340;(void)p.submit.preemptIrq();
         lowfence[1]=first;CHECK(!p.submit.fencePending(first));
-        CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==0);
+        at_look=0;CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==0 && at_look==1 && !p.submit.faultSuspects(nullptr,0));p.submit.setFaultLook(nullptr);
         CHECK(p.submit.fenceProgress(&issued,&retired) && issued==second && retired==second);
         CHECK(p.submit.wait(first,&ringclock,0)==0 && p.submit.observeFence(first,nullptr,0)==0);
         CHECK(p.submit.wait(second+1,&ringclock,0)==kIOReturnBadArgument);
