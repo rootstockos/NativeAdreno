@@ -665,8 +665,11 @@ bool NativeAdrenoSubmit::completeSwitch()
     if(now->restoreWptr()) {markPreemptDead(6);return false;}
     if(restored)preempt_.noteRestoredWptr();
     if(!preempt_.releaseKeepalive()) {markPreemptDead(7);return false;}
+    /* The second ring was served until now, when the CP leaves it as when it comes to it: its next wait (PreemptAgingUs) starts here. Counted
+     * from its arrival alone, a job longer than that wait left the ring due again at once, and the compositor's frame, just begun, had to
+     * let the next long job in first. */
+    low_service_us_=clock_now_?clock_now_(clock_cookie_):0;
     if(preempt_.loaded()==1) {
-        low_service_us_=clock_now_?clock_now_(clock_cookie_):0;
         uint32_t slice_us=aging_grant_?PreemptAgingSliceUs:0;
         if(!aging_grant_ && preempt_min_slice_us_ && !pendingOn(0)) {
             slice_us=preempt_min_slice_us_;

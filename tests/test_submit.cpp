@@ -900,9 +900,11 @@ int main()
             CHECK(p.submit.deadReason()==0 && !p.submit.preemptDead() && p.submit.recoveryEpoch()==epoch+1);
             CHECK(p.submit.lateSwitches()==1 && p.submit.lateSwitchUs()==1120000);
             CHECK(cp.regs[0x0807]==p.ring.writePointer());                             /* the first ring got its write pointer */
-            CHECK((cp.regs[0x08a0]&1) && p.submit.preemptStats().triggers==3);         /* and B, waiting long enough, is next */
+            CHECK(!(cp.regs[0x08a0]&1) && p.submit.preemptStats().triggers==2);
+            fencemem[1]=c;clock_us+=20001;CHECK(p.submit.retireCompleted()==0);         /* C is done, D still to come: B has waited long enough */
+            CHECK((cp.regs[0x08a0]&1) && p.submit.preemptStats().triggers==3);
             CHECK(NativeAdrenoPreempt::recordWptr(rec[1])==low.writePointer());        /* up to E: the CP takes it from the record */
-            fencemem[1]=c;finishSwitch();CHECK(p.submit.preemptIrq() && low.current());
+            finishSwitch();CHECK(p.submit.preemptIrq() && low.current());
             CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==3);
             lowfence[1]=e;clock_us+=3000;CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==1 && (cp.regs[0x08a0]&1));
             finishSwitch();CHECK(p.submit.preemptIrq() && p.ring.current());
@@ -1002,6 +1004,29 @@ int main()
             end();CHECK(p.submit.lateSwitches()==2);
         }
         std::puts("PASS a switch is waited for while the CP moves in the ring it leaves");
+        /* 9. A second-ring job longer than the aging time, more of them behind it, and a compositor's frame of two jobs: the frame keeps the CP
+         * for the aging time after the switch, and a first ring that stays busy lets the second in after that. */
+        for(const uint32_t job_us:{1000000u,5000u}) {
+            Path p;NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
+            makePair(p,low,lowmem,sizeof(lowmem),lowfence,sizeof(lowfence),rec,info);
+            NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t l1=0,l2=0,h1=0,h2=0;
+            cp.regs[0x0210]=0x800001;clock_us=100;
+            p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&l1,&ringclock)==0);
+            p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&l2,&ringclock)==0);
+            finishSwitch();CHECK(p.submit.preemptIrq() && low.current());
+            clock_us+=2000;p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&h1,&ringclock)==0 && (cp.regs[0x08a0]&1));
+            p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&h2,&ringclock)==0);
+            clock_us+=job_us;lowfence[1]=l1;finishSwitch();CHECK(p.submit.preemptIrq() && p.ring.current());
+            CHECK(!(cp.regs[0x08a0]&1));                                               /* not asked back at once */
+            clock_us+=4000;fencemem[1]=h1;CHECK(p.submit.retireCompleted()==0 && !(cp.regs[0x08a0]&1));
+            clock_us+=16000;CHECK(p.submit.retireCompleted()==0 && !(cp.regs[0x08a0]&1));
+            clock_us+=1;CHECK(p.submit.retireCompleted()==0 && (cp.regs[0x08a0]&1));   /* 20 ms with the first ring still busy: its turn */
+            finishSwitch();CHECK(p.submit.preemptIrq() && low.current());
+            lowfence[1]=l2;clock_us+=3000;CHECK(p.submit.retireCompleted()==0 && (cp.regs[0x08a0]&1));
+            finishSwitch();CHECK(p.submit.preemptIrq() && p.ring.current());
+            fencemem[1]=h2;CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==0);
+        }
+        std::puts("PASS the first ring keeps the CP for the aging time after a long second-ring job");
         /* M4.8 Component C: lock-free display fence-watch hooks (per-surface ring wake, global wake,
          * one-shot delivery, disarm, Dekker already-done wake, and recovery force-wake). */
         {
