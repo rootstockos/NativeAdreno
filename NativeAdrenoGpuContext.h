@@ -104,6 +104,8 @@ public:
      * a stalled transaction (FSR.SS) is terminated through CB_RESUME and the latched FSR written back. out[] = FSR, FAR lo, FAR hi,
      * FSYNR0 as found; FSR (its fault bits) 0 when no fault was latched. */
     IOReturn endFault(uint32_t out[4]);
+    /* A fault is latched in the bank (FSR's fault bits). Reads one register, clears nothing. */
+    bool faultLatched() const;
     /* The bank's TTBR0 as the SMMU holds it now. */
     IOReturn readTtbr0(uint64_t *out) const;
     /* A one-dword indirect buffer (CP_NOP) in the scratch page of p's address space, for the CP table-switch check. */

@@ -251,6 +251,7 @@ private:
     IOReturn release(Job &,bool acquire_imports=true);
     IOReturn poison();
     int32_t next_owner_=0;
+    struct TableOwner {uint64_t table;int32_t pid;} table_owners_[64]{};   /* by ASID, the last submitter over each table */
     /* The clock of the last submission, for the time a job is seen retired (release has no clock of its own). */
     uint64_t (*clock_now_)(void *)=nullptr;void *clock_cookie_=nullptr;
 public:
@@ -370,6 +371,8 @@ public:
      * [9..12] the SMMU context's FSR, FAR lo, FAR hi, FSYNR0 as they read now (not cleared), [13] the ring the CP runs, [14] a switch
      * in flight, [15] the job's IB bytes. False when no active job has that fence. */
     bool hangDetail(uint32_t fence,uint32_t out[16]);
+    /* The process that last submitted over a table (TTBR0 as the bank holds it); 0 when it is not known. */
+    int32_t ownerOfTable(uint64_t ttbr0) const {const TableOwner &o=table_owners_[(ttbr0>>48)&63];return ttbr0 && o.table==ttbr0?o.pid:0;}
     /* A fault or hang retires the guilty fence and replays later jobs. A scheduling rescue replays every unfinished job from
      * oldest onward. fault_status selects fault recovery even when a ring switch stranded pending work. The guilty VM receives
      * noteHang; an unusable VM gets empty commands on replay. Callers serialize this with every other method. */

@@ -29,16 +29,22 @@ static void reset()
     mmio[0]=0x002f0406;mmio[0x20/4]=0x4c017e18;mmio[0x24/4]=0x40000016;mmio[0x28/4]=0x1433;
     for(unsigned i=0;i<24;++i)mmio[(0xc00+4*i)/4]=0x20000;   /* every S2CR FAULT, every SMR invalid */
 }
-static int read32(void *,size_t at,uint32_t *v){CHECK(at%4==0 && at<=SMMU_BYTES-4);*v=mmio[at/4];return 0;}
+static void noteRead(size_t at);
+static int read32(void *,size_t at,uint32_t *v){CHECK(at%4==0 && at<=SMMU_BYTES-4);noteRead(at);*v=mmio[at/4];return 0;}
 static int read64(void *,size_t at,uint64_t *v){CHECK(at%8==0 && at<=SMMU_BYTES-8);std::memcpy(v,mmio+at/4,8);return 0;}
+static std::vector<size_t> fault_reads;   /* the fault record's registers read since the last clear of FSR */
+static size_t reads_at_clear;   /* at the first clear */
+static unsigned clears;
 static int write32(void *,size_t at,uint32_t v)
 {
     CHECK(at%4==0 && at<=SMMU_BYTES-4);
+    if((at&0xfff)==0x58 && at>=0x20000) {if(!clears++)reads_at_clear=fault_reads.size();fault_reads.clear();}
     if((at&0xfff)==0x58 && at>=0x20000) {mmio[at/4]&=~v;return 0;}   /* context FSR is write-one-to-clear */
     mmio[at/4]=v;return 0;
 }
 static int write64(void *,size_t at,uint64_t v){CHECK(at%8==0 && at<=SMMU_BYTES-8);std::memcpy(mmio+at/4,&v,8);return 0;}
 static int barrier(void *){return 0;}
+static void noteRead(size_t at) {if(at>=0x20000 && ((at&0xfff)==0x60 || (at&0xfff)==0x64 || (at&0xfff)==0x68))fault_reads.push_back(at);}
 /* How many of the calls from `first` on were made on one of the context's buffers, and with which operation. */
 static unsigned onBuffers(const NativeAdrenoGpuContext &context,size_t first,unsigned op)
 {
@@ -109,6 +115,19 @@ int main()
     mark=calls.size();
     CHECK(context.destroyVm(space)==kIOReturnSuccess && onBuffers(context,mark,NativeAdrenoInvalidate)==GpuBufferCount-1);
     native_adreno_maint_all=0;
+    /* A fault: seen without being touched, read whole before the status is written back, and gone after. 0x400 is the format, not a fault. */
+    {
+        const size_t cb=0x20000;
+        mmio[(cb+0x58)/4]=0x400;
+        uint32_t fault[4]={};
+        CHECK(!context.faultLatched() && context.endFault(fault)==kIOReturnSuccess && !fault[0]);
+        mmio[(cb+0x58)/4]=0x80000408;mmio[(cb+0x60)/4]=0x200000;mmio[(cb+0x64)/4]=0;mmio[(cb+0x68)/4]=0x13;
+        CHECK(context.faultLatched() && context.faultLatched() && mmio[(cb+0x58)/4]==0x80000408);
+        fault_reads.clear();clears=0;
+        CHECK(context.endFault(fault)==kIOReturnSuccess && clears==1 && reads_at_clear==3);
+        CHECK(fault[0]==0x80000008 && fault[1]==0x200000 && !fault[2] && fault[3]==0x13 && !context.faultLatched());
+        std::puts("PASS: a latched fault is read whole, then cleared");
+    }
     /* gpu-private-pages=0: a second bring-up leaves every buffer open, in both kinds of table. */
     {
         reset();test_private_pages=0;

@@ -427,7 +427,17 @@ int main()
         CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung);   /* 209 ms */
         clock_us+=400000;
         CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && hung);    /* 609 ms and the CP still */
+        CHECK(p.submit.ownerOfTable(p.vm.ttbr0())==0);
         std::puts("PASS hangcheck judges a job only after it waited a whole period");
+    }
+    /* A fault's process: whoever submitted last over the table the bank holds. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t fence=0;
+        p.submit.nextOwner(77);
+        CHECK(p.submit.submit(&p.vm,&buffer,1,5,&fence,&ringclock)==kIOReturnSuccess);
+        CHECK(p.submit.ownerOfTable(p.vm.ttbr0())==77 && !p.submit.ownerOfTable(p.vm.ttbr0()^0x1000) && !p.submit.ownerOfTable(0));
+        std::puts("PASS a table's last submitter is known");
     }
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);NativeAdrenoRing low;

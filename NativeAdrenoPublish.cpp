@@ -29,6 +29,7 @@
 #include "NativeAdrenoDiag.h"
 #include "NativeAdrenoSubmitDiagnostic.h"
 #include "NativeAdrenoGpuContext.h"
+#include "NativeAdrenoFaultLog.h"
 #include "NativeAdrenoPool.h"
 #include "NativeGpuTrace.inc"
 
@@ -451,6 +452,9 @@ extern "C" {volatile uint32_t native_adreno_recovery[8];}
 /* SMMU context faults ended before a restart (NativeAdrenoGpuContext::endFault): [0] how many, then the last one's FSR, FAR lo, FAR hi,
  * FSYNR0. A latched FSR fails every later table operation's proof of the bank, so a restart that left it would poison the tables. */
 extern "C" {volatile uint32_t native_adreno_recovery_fault[5];}
+/* Every SMMU fault of the GPU the driver saw (NativeAdrenoFaultLog::copy): [0] faults, [1] writes, [2] refused by the page's permission,
+ * [3] by a privileged access, [4] looks that found more than one, then the last one: [5] FSR, [6..7] FAR, [8] FSYNR0, [9] pid, [10..11] us. */
+extern "C" {volatile uint32_t native_adreno_faults[12];}
 extern "C" volatile uint32_t native_adreno_stall[2+NativeAdrenoRingStallWords];
 /* The GPU's power and clock around each of the first four hangs (BootLog's [gpu hang power] rows): [0] hang number, [1] GPU busy
  * share over the last hangcheck window in permille (GMU XO busy counter, from the governor's samples), [2] that window's ms, [3] the
@@ -470,6 +474,34 @@ static void recoveryLine(const char *text)
     uint64_t values[12]={};
     strlcpy(reinterpret_cast<char *>(&values[1]),text,sizeof(values)-sizeof(values[0]));
     native_gpu_trace_record(GpuTraceProblem,0,values,12);
+}
+static NativeAdrenoFaultLog gFaults;
+static void countFault(const uint32_t fault[4])
+{
+    const uint64_t now=g.clock.now_us?g.clock.now_us(g.clock.cookie):0;
+    if(gFaults.count(fault,now))gFaults.copy(native_adreno_faults);
+}
+/* One look at the context bank per hang check period, after the check. reported: this check found a hang and wrote its report, so the
+ * fault is no longer needed there. */
+static void faultLook(bool reported)
+{
+    if(!g.context || !g.submit)return;
+    const uint64_t now=g.clock.now_us?g.clock.now_us(g.clock.cookie):0;
+    if(g.context->faultLatched()) {
+        uint32_t issued=0,retired=0;
+        const bool known=g.submit->fenceProgress(&issued,&retired,nullptr);
+        if(!gFaults.waiting()) {
+            uint64_t table=0;
+            (void)g.context->readTtbr0(&table);
+            gFaults.sight(issued,g.submit->ownerOfTable(table));
+        }
+        if(reported || !known || gFaults.due(retired)) {
+            uint32_t fault[4]={};
+            if(!g.context->endFault(fault))countFault(fault);
+        }
+    }
+    char text[160];
+    if(gFaults.line(text,sizeof text,now))IOLog("[gpu fault] %s\n",text);
 }
 /* The board's GPU restart (a6xx_recover's reset and hw_init), installed before or after publication. */
 extern "C" void native_adreno_set_restart(NativeAdrenoRestart restart,void *cookie)
@@ -570,6 +602,7 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
                 uint32_t fault[4]={};uint64_t fault_table=0;
                 if(g.context)(void)g.context->readTtbr0(&fault_table);
                 const IOReturn fault_status=g.context?g.context->endFault(fault):kIOReturnNotReady;
+                if(!fault_status)countFault(fault);
                 if(!fault_status && fault[0]) {
                     native_adreno_recovery_fault[0]=native_adreno_recovery_fault[0]+1;
                     for(unsigned i=0;i<4;++i)native_adreno_recovery_fault[1+i]=fault[i];
@@ -612,6 +645,7 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
                 publishSharedStatus();
             }
         }
+        faultLook(!checked && hung);
         IOLockUnlock(g.lock);
         /* msm's hangcheck_handler retires here too ("workaround for missing irq"): a fence whose interrupt was lost still wakes its
          * waiters and moves the rings within one period. */

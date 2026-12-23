@@ -257,6 +257,15 @@ IOReturn NativeAdrenoGpuContext::endFault(uint32_t out[4])
     if(io->write32(io->cookie,(size_t)offset+0x58,out[0]) || io->barrier(io->cookie))return kIOReturnIOError;
     return kIOReturnSuccess;
 }
+bool NativeAdrenoGpuContext::faultLatched() const
+{
+    if(!ready_)return false;
+    NativeAdrenoSmmuContext &smmu=const_cast<NativeAdrenoSmmuContext &>(smmu_);
+    const ArmSmmu4KIo *io=smmu.ioHandle();
+    const uint64_t offset=smmu.stateHandle()->context_offset;
+    uint32_t fsr=0;
+    return offset && !io->read32(io->cookie,(size_t)offset+0x58,&fsr) && (fsr&~UINT32_C(0x600));
+}
 IOReturn NativeAdrenoGpuContext::readTtbr0(uint64_t *out) const
 {
     if(!out)return kIOReturnBadArgument;*out=0;
