@@ -534,6 +534,7 @@ extern "C" void native_adreno_set_restart(NativeAdrenoRestart restart,void *cook
 static void nativeAdrenoHangcheck(void *,wait_result_t)
 {
     uint64_t last_busy=0,last_busy_at=0;
+    uint32_t last_late=0;
     for(;;) {
         IOSleep(500);
         IOLockLock(g.lock);
@@ -552,6 +553,12 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
             recoveryLine(text);
         }
         last_check=checked;
+        if(g.submit && g.submit->lateSwitches()!=last_late) {
+            last_late=g.submit->lateSwitches();
+            char text[88];
+            snprintf(text,sizeof text,"late switch #%u took %uus, second ring back",last_late,g.submit->lateSwitchUs());
+            recoveryLine(text);
+        }
         last_busy=busy;last_busy_at=busy_at;
         if(g.submit && !checked && hung) {
             native_adreno_recovery[0]=native_adreno_recovery[0]+1;
@@ -2053,8 +2060,9 @@ extern "C" bool native_adreno_preempt_irq()
      * and otherwise by the next submission's or retirement's pass (NativeAdrenoSubmit::driveSwitch completes a switch in flight
      * before it starts another), so nothing waits on the lock from this path. */
     if(!IOLockTryLock(g.lock))return false;
+    const bool dead=g.submit->preemptDead();
     const bool done=g.submit->preemptIrq();
-    if(g.submit->preemptDead())publishSharedStatus();
+    if(dead || g.submit->preemptDead())publishSharedStatus();
     IOLockUnlock(g.lock);
     return done;
 }

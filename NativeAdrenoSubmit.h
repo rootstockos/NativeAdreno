@@ -209,8 +209,9 @@ private:
     bool last_stranded_=false;
     uint32_t recovery_info_[4]={};   /* the last recovery: the hung job's ring (9: none), each ring's newest fence, the ring the CP ran */
     /* A switch that cannot be made (the trigger refused, or the CP did not finish one in time) leaves the second ring's jobs without a
-     * CP to run them. The ring is then given up for good (preempt_dead_, with the reason) and the GPU restart replays what it holds on
-     * the first ring (stranded_: recover() starts from the oldest job that never ran). */
+     * CP to run them. The ring is then given up (preempt_dead_, with the reason) and the GPU restart replays what it holds on the first
+     * ring (stranded_: recover() starts from the oldest job that never ran). Only a switch that was late (reason 2) and then finishes
+     * without a restart gives the ring back (completeSwitch). */
     /* msm's DRM_MSM_HANGCHECK_DEFAULT_PERIOD: a job is judged only after it has waited one whole period. */
     enum : uint32_t {HangcheckPeriodUs=500000,LongJobCaptureUs=100000};
     enum : uint32_t {PreemptSwitchTimeoutUs=1000000,PreemptStrandedUs=2000000,
@@ -221,6 +222,7 @@ private:
     bool defer_submit_acquire_=false; /* When IRQ fencePass is active, submit() skips dc civac jobs */
     uint64_t low_service_us_=0,low_slice_until_=0;
     uint32_t dead_reason_=0,rescues_=0,recovery_epoch_=0;
+    uint32_t late_switches_=0,late_switch_us_=0;   /* switches that finished after PreemptSwitchTimeoutUs, and how long the last one took */
     /* M4.8 3D-4: 256-slot zero-heap GPU write generation table keyed by {first_pa, mid_pa, last_pa}.
      * overflow_gen starts at 1 and increments on slot eviction, incomplete fallback submit, or recovery/reset. */
     enum : uint32_t { SurfaceGenSlots = 256 };
@@ -289,6 +291,8 @@ public:
     bool lastRecoveryStranded() const {return last_stranded_;}
     uint32_t recoveryInfo(unsigned i) const {return i<4?recovery_info_[i]:0;}
     uint32_t deadReason() const {return preempt_dead_?dead_reason_:0;}
+    uint32_t lateSwitches() const {return late_switches_;}
+    uint32_t lateSwitchUs() const {return late_switch_us_;}
     uint32_t preemptAgingUs() const {return preempt_aging_us_;}
     /* The second ring and the switch between them. Both rings must be attached, their records and SMMU info pages mapped; the
      * caller keeps those buffers alive. `on` false keeps the second ring out of use (the first ring alone, as before). The rings

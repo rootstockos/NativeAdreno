@@ -592,6 +592,7 @@ int main()
         NativeAdrenoRecovery result{};
         auto restart=[](void *,NativeAdrenoRing *ring,uint32_t completed)->IOReturn {return ring->restart(completed);};
         CHECK(p.submit.recover(restart,nullptr,&ringclock,&result,faulted?0x80000002u:0)==kIOReturnSuccess);
+        cp.regs[0x08a0]&=~1u;CHECK(!p.submit.preemptIrq() && p.submit.deadReason()==2);   /* a restart does not give the ring back */
         if(faulted) {
             CHECK(result.guilty==&p.vm && !p.submit.lastRecoveryStranded() && !result.replayed &&
                 result.completed==high_fence && p.submit.outstanding()==0 && p.vm.hangs()==1);
@@ -840,6 +841,82 @@ int main()
             clock_us=100+1000001;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+2 && p.submit.deadReason()==2);
         }
         std::puts("PASS P0-4 gpu-preempt-aging-us tunable, restore_wptr_/keepalive barrier, and idle-stuck yield recovery");
+        /* 6. A switch that the CP finishes only after the 1 s limit gives the second ring back. The phone's freeze of a dragged map: job A on
+         * the second ring runs 1.1 s, B of the same queue waits behind it, the compositor's C asks for the first ring. The switch is given
+         * up while A still runs and then completes: B ran never again, and the screen waited for B on an idle GPU. */
+        const auto finishSwitch=[] {cp.regs[0x08a0]&=~1u;};
+        for(bool interrupt:{true,false}) {
+            Path p;NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
+            makePair(p,low,lowmem,sizeof(lowmem),lowfence,sizeof(lowfence),rec,info);
+            NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t a=0,b=0,c=0,d=0,e=0;
+            const uint32_t timeouts=native_adreno_switch_timeouts;
+            clock_us=100;
+            p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&a,&ringclock)==0);
+            finishSwitch();CHECK(p.submit.preemptIrq() && low.current());
+            cp.regs[0x0210]=0x800001;                                                  /* busy: never nudged */
+            clock_us+=5000;p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&b,&ringclock)==0);
+            p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&c,&ringclock)==0);
+            CHECK(low.lastSubmitted()==b && p.ring.lastSubmitted()==c && (cp.regs[0x08a0]&1));
+            bool hung=true;
+            CHECK(p.submit.hangCheck(&hung)==0 && !hung);
+            const uint32_t epoch=p.submit.recoveryEpoch();
+            clock_us+=1100000;CHECK(p.submit.hangCheck(&hung)==0 && hung && p.submit.deadReason()==2);
+            CHECK(native_adreno_stall[0]==c && native_adreno_switch_timeouts==timeouts+1 && p.submit.recoveryEpoch()==epoch+1);
+            /* Sent meanwhile: another queue's low work goes to the first ring, the waiting queue's stays behind its own jobs. */
+            p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,9,&d,&ringclock)==0 && p.ring.lastSubmitted()==d);
+            p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&e,&ringclock)==0 && low.lastSubmitted()==e);
+            CHECK(a<b && b<c && c<d && d<e);
+            /* A ends and the CP finishes the switch. */
+            clock_us+=20000;lowfence[1]=a;cp.regs[0x0807]=0;finishSwitch();cp.writes.clear();
+            if(interrupt)CHECK(p.submit.preemptIrq());
+            else {CHECK(p.submit.hangCheck(&hung)==0 && !hung);}                       /* the interrupt was lost: the check sees it */
+            CHECK(p.submit.deadReason()==0 && !p.submit.preemptDead() && p.submit.recoveryEpoch()==epoch+1);
+            CHECK(p.submit.lateSwitches()==1 && p.submit.lateSwitchUs()==1120000);
+            CHECK(cp.regs[0x0807]==p.ring.writePointer());                             /* the first ring got its write pointer */
+            CHECK((cp.regs[0x08a0]&1) && p.submit.preemptStats().triggers==3);         /* and B, waiting long enough, is next */
+            CHECK(NativeAdrenoPreempt::recordWptr(rec[1])==low.writePointer());        /* up to E: the CP takes it from the record */
+            fencemem[1]=c;finishSwitch();CHECK(p.submit.preemptIrq() && low.current());
+            CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==3);
+            lowfence[1]=e;clock_us+=3000;CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==1 && (cp.regs[0x08a0]&1));
+            finishSwitch();CHECK(p.submit.preemptIrq() && p.ring.current());
+            fencemem[1]=d;CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==0);
+            uint32_t issued=0,retired=0;CHECK(p.submit.fenceProgress(&issued,&retired) && issued==e && retired==e);
+            CHECK(p.submit.hangCheck(&hung)==0 && !hung);
+            /* Low work takes the second ring again. */
+            p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,9,&d,&ringclock)==0 && low.lastSubmitted()==d);
+        }
+        /* The other way round, again and again: the switch to the second ring comes late, and work for the first ring waits behind it. */
+        {
+            Path p;NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
+            makePair(p,low,lowmem,sizeof(lowmem),lowfence,sizeof(lowfence),rec,info);
+            NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t l=0,h=0;
+            cp.regs[0x0210]=0x800001;clock_us=100;
+            const uint32_t timeouts=native_adreno_switch_timeouts;
+            for(uint32_t turn=1;turn<=5;++turn) {
+                p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&l,&ringclock)==0 && low.lastSubmitted()==l && (cp.regs[0x08a0]&1));
+                clock_us+=1000001;CHECK(p.submit.retireCompleted()==0 && p.submit.deadReason()==2 && native_adreno_switch_timeouts==timeouts+turn);
+                CHECK(p.submit.retireCompleted()==0 && native_adreno_switch_timeouts==timeouts+turn);
+                p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&h,&ringclock)==0);
+                clock_us+=500;finishSwitch();CHECK(p.submit.retireCompleted()==0);     /* seen by a retirement */
+                CHECK(p.submit.deadReason()==0 && p.submit.lateSwitches()==turn && low.current()==!(cp.regs[0x08a0]&1));
+                lowfence[1]=l;clock_us+=3000;CHECK(p.submit.retireCompleted()==0 && (cp.regs[0x08a0]&1));
+                finishSwitch();CHECK(p.submit.preemptIrq() && p.ring.current());
+                fencemem[1]=h;CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==0);
+            }
+        }
+        /* Late and broken: the power vote cannot be given back, so the second ring stays given up. */
+        {
+            static bool refuse;refuse=false;
+            Path p;NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
+            makePair(p,low,lowmem,sizeof(lowmem),lowfence,sizeof(lowfence),rec,info,[](void *,uint32_t,uint32_t)->int {return refuse;});
+            NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t l=0;
+            cp.regs[0x0210]=0x800001;clock_us=100;
+            p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&l,&ringclock)==0);
+            clock_us+=1000001;CHECK(p.submit.retireCompleted()==0 && p.submit.deadReason()==2);
+            refuse=true;finishSwitch();CHECK(!p.submit.preemptIrq() && p.submit.preemptDead() && !p.submit.lateSwitches());
+            refuse=false;CHECK(!p.submit.preemptIrq() && p.submit.preemptDead());
+        }
+        std::puts("PASS a switch that finishes after its limit gives the second ring back");
         /* M4.8 Component C: lock-free display fence-watch hooks (per-surface ring wake, global wake,
          * one-shot delivery, disarm, Dekker already-done wake, and recovery force-wake). */
         {

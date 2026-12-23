@@ -556,7 +556,7 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
     /* A switch the interrupt saw finish (or that finished while its handler could not take the lock) is taken first. */
     if(preempt_.inFlight()) {
         if(!completeSwitch()) {
-            /* The CP never finished a switch: no more are tried (the restart in recover() brings the CP back). */
+            /* The CP has not finished a switch in time: no more are tried until it does (completeSwitch) or recover() restarts the GPU. */
             if(!preempt_dead_ && preempt_.timedOut(PreemptSwitchTimeoutUs)) {
                 uint32_t progress[6]={};
                 (void)ring(0)->progressState(progress);
@@ -653,6 +653,14 @@ bool NativeAdrenoSubmit::completeSwitch()
         low_slice_until_=slice_us && low_service_us_?low_service_us_+slice_us:0;
     }
     aging_grant_=false;
+    /* The switch given up as too slow (reason 2) has finished after all: the ring it left was busy with one long job, and nothing is wrong
+     * with the CP. Without a restart nobody else would give the second ring back, and its waiting jobs, with everyone who waits for them,
+     * would stand still on an idle GPU. Every job is still on the ring it was sent to, so fences and surface generations stay as they are.
+     * A completion that failed above, and every other reason, leaves the ring given up. */
+    if(preempt_dead_ && dead_reason_==2) {
+        preempt_dead_=false;dead_reason_=0;stranded_=false;
+        ++late_switches_;late_switch_us_=preempt_.stats().last_us;
+    }
     return true;
 }
 bool NativeAdrenoSubmit::preemptIrq()
@@ -1692,10 +1700,11 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
     /* A job on a ring that the CP cannot reach: switching was given up (dead), or a second-ring job has waited so long that the
      * switch is not coming. The first ring's progress hides this from the check below, so it is judged on its own. */
     if(preemption()) {
-        if(preempt_.inFlight() && !preempt_dead_) {
-            const uint32_t before_nudges=preempt_nudges_;
+        if(preempt_.inFlight()) {
+            const uint32_t before_nudges=preempt_nudges_,before_completed=preempt_.stats().completed;
             driveSwitch(nullptr);
-            if(preempt_nudges_!=before_nudges)return kIOReturnSuccess;
+            /* Nudged, or a switch only now seen as finished: the ring it brought in is judged at the next check. */
+            if(preempt_nudges_!=before_nudges || preempt_.stats().completed!=before_completed)return kIOReturnSuccess;
         }
         const uint64_t now=clock_now_?clock_now_(clock_cookie_):0;
         /* A busy high ring starves the low one by design (driveSwitch lets it through after PreemptAgingUs); only a low-ring job that waits
