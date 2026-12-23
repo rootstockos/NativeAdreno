@@ -22,6 +22,7 @@ extern "C" volatile uint32_t native_adreno_coherent_skips[4];
 extern "C" uint32_t native_adreno_submit_count(void);
 extern "C" volatile uint32_t native_adreno_method_stats[20][4];
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
+extern "C" volatile uint32_t native_adreno_import_policy;   /* NativeAdrenoVm.cpp */
 static std::vector<std::vector<uint64_t>> rejected;
 /* The display's side of compressed scanout, recorded. */
 struct NativeAdrenoScanMemory {void *object;bool (*hold)(void *);void (*drop)(void *);unsigned (*pages)(void *,uint64_t *,unsigned);};
@@ -307,8 +308,10 @@ int main()
         shown={};
     }
     /* Host import: a caller's pages become a BO with scattered spans, map into the GPU, refuse a CPU-map token and the task-less
-     * dispatch path, and unpin on free. */
+     * dispatch path, and unpin on free. With gpu-import-policy=0 every import is maintained around every submission. */
     {
+        CHECK(native_adreno_import_policy==1);   /* the driver's default */
+        native_adreno_import_policy=0;
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         NativeAdrenoAbiParams params{};
         CHECK(p.client.query(&params)==kIOReturnSuccess && (params.flags&NativeAdrenoParamsHostImport));
@@ -374,6 +377,33 @@ int main()
         CHECK(p.client.importBo(&ro_request,task,&ro)==kIOReturnIOError);
         fixture.prepare_fail=false;
         CHECK(fixture.imports_live==before && p.client.liveObjects()==0);
+        CHECK(p.client.close()==kIOReturnSuccess);
+        native_adreno_import_policy=1;
+    }
+    /* The import policy the driver starts with: an import the GPU may write is maintained when it is mapped and not around submissions;
+     * one it only reads is cleaned before every submission, since the CPU draws into it. */
+    for(const uint32_t permissions:{3u,1u}) {
+        CHECK(native_adreno_import_policy==1 && !native_adreno_io_coherent);
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        void *task=reinterpret_cast<void *>(0x77);
+        NativeAdrenoAbiBoImport request{0x10000000,4*4096};NativeAdrenoAbiBoAllocReply imported{};
+        CHECK(p.client.importBo(&request,task,&imported)==kIOReturnSuccess);
+        const unsigned physical=fixture.physical_calls;
+        NativeAdrenoAbiBoMap map{imported.handle,0x808000,permissions,0,2,0};NativeAdrenoAbiBoMapReply mapped{};
+        CHECK(p.client.mapBo(&map,&mapped)==kIOReturnSuccess && fixture.physical_calls==physical+4);
+        NativeAdrenoAbiBoAlloc ib_alloc{4096,12,1};NativeAdrenoAbiBoAllocReply ib{};
+        CHECK(p.client.allocBo(&ib_alloc,&ib)==kIOReturnSuccess);
+        NativeAdrenoAbiBoMap ib_map{ib.handle,0x800000,3,0,2,0};NativeAdrenoAbiBoMapReply ib_mapped{};
+        CHECK(p.client.mapBo(&ib_map,&ib_mapped)==kIOReturnSuccess);
+        NativeAdrenoAbiSubmit submit{};submit.buffer_count=1;submit.buffers[0]={ib.handle,0x800000,256};
+        NativeAdrenoAbiSubmitReply reply{};
+        const size_t bytes=fixture.physical_bytes,cleaned=permissions==1u?4*4096:0;
+        CHECK(p.client.submit(&submit,&reply,&ringclock)==kIOReturnSuccess && fixture.physical_bytes==bytes+cleaned);
+        fencemem[1]=reply.fence;
+        NativeAdrenoAbiWaitFence wait{reply.fence,UINT64_C(1000000)};
+        CHECK(p.client.waitFence(&wait,&ringclock)==kIOReturnSuccess && fixture.physical_bytes==bytes+cleaned);
+        NativeAdrenoAbiBoFree ib_free{ib.handle},released{imported.handle};
+        CHECK(p.client.freeBo(&ib_free)==kIOReturnSuccess && p.client.freeBo(&released)==kIOReturnSuccess);
         CHECK(p.client.close()==kIOReturnSuccess);
     }
     /* With IO coherence proved, an import the GPU only reads maps write-back inner-shareable whatever the client asked (a GPU-written one

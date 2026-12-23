@@ -10,6 +10,7 @@
 #define CB 0x22000
 extern "C" {
 extern volatile uint32_t native_adreno_stall_hang;
+extern volatile uint32_t native_adreno_import_policy;
 extern volatile uint32_t native_adreno_stall_capture_status;
 extern volatile uint32_t native_adreno_stall[24];
 extern volatile uint32_t native_adreno_stall_fault[32];
@@ -925,8 +926,11 @@ int main()
         std::puts("PASS M4.8 Component C display fence-watch hooks");
         }
     }
-    /* R5 Fix B: Two-phase unlocked completion cache maintenance (strict per-ring order, DMA/cache exclusion, abort cleanup, jobs_-full deferral). */
+    /* R5 Fix B: Two-phase unlocked completion cache maintenance (strict per-ring order, DMA/cache exclusion, abort cleanup, jobs_-full deferral).
+     * Only with gpu-import-policy=0 does a GPU-written import have such work. */
     {
+        CHECK(native_adreno_import_policy==1);   /* the driver's default */
+        native_adreno_import_policy=0;
         Path p; CHECK(exposed(p) == kIOReturnSuccess);
         NativeAdrenoMemory imp, extra, unpinned;
         void *task = reinterpret_cast<void *>(0x99);
@@ -1091,6 +1095,30 @@ int main()
         CHECK(p.vm.unmap(unpinned_h) == kIOReturnSuccess);
         p.submit.setDeferSubmitAcquire(false);
         std::puts("PASS R5 Fix B: Two-phase unlocked acquire (per-ring ordering, DMA exclusion, abort cleanup, jobs_-full drain)");
+        native_adreno_import_policy=1;
+    }
+    /* With the import policy the driver starts with, the same import leaves nothing to do at completion: submit() retires its job at once. */
+    {
+        Path p; CHECK(exposed(p) == kIOReturnSuccess);
+        NativeAdrenoMemory imp;
+        CHECK(imp.importTask(reinterpret_cast<void *>(0x99), 0x40000000, 8192, 36, 16384) == kIOReturnSuccess);
+        uint64_t imp_h = 0;
+        CHECK(p.vm.map(&imp, 0, 0x804000, 3u, 0u, 2u, &imp_h) == kIOReturnSuccess);
+        NativeAdrenoSubmitManifest mf{};
+        mf.has_manifest = true; mf.complete = true; mf.count = 1;
+        mf.entries[0] = {imp_h, 0u, 2u, 3u, 0u};
+        NativeAdrenoSubmitBuffer sb{p.handle, 0x800000, 64};
+        uint32_t f1 = 0, f2 = 0;
+        const unsigned physical = fixture.physical_calls;
+        CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f1, &ringclock, &mf) == kIOReturnSuccess);
+        p.submit.setDeferSubmitAcquire(true);
+        fencemem[0] = p.ring.writePointer(); fencemem[1] = f1;
+        mf.count = 0;
+        CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f2, &ringclock, &mf) == kIOReturnSuccess);
+        CHECK(p.submit.outstanding() == 1 && fixture.physical_calls == physical);
+        fencemem[0] = p.ring.writePointer(); fencemem[1] = f2;
+        CHECK(p.submit.retireCompleted(false) == kIOReturnSuccess && p.submit.outstanding() == 0);
+        CHECK(p.vm.unmap(imp_h) == kIOReturnSuccess);
     }
     std::printf("PASS: 1 execbuf submission with exact IB packet and fence, 8 pre-reference refusals, 1 duplicate-buffer reference case and 1 poisoned-commit retention case over software SMMU/CP peers; 2 write-combine audit cases (trusted, dirty and failed); 1 hangcheck and 1 recovery with replay, 1 usable VM after recovery and 1 failed restart\n");
 }
