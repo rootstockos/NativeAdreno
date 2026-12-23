@@ -134,8 +134,11 @@ static int exposed(Path &p,bool write_combined=false)
 void NativeAdrenoNotePhase(unsigned,size_t) {}
 extern "C" {extern volatile uint32_t native_adreno_submit_ibs[4],native_adreno_diag,native_adreno_ib_log[4][4+28],native_adreno_ib_log_count;
     extern volatile uint64_t native_adreno_submit_us[8];}
+extern "C" volatile uint32_t native_adreno_import_policy;
 int main()
 {
+    /* The board's default leaves the cache maintenance of imports the GPU writes out; these tests count it, so it is on here. */
+    native_adreno_import_policy=0;
     /* One validated indirect-buffer submission with exact ring bytes. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);

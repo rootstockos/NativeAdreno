@@ -135,8 +135,11 @@ static int exposed(Path &p)
     if(p.execbuf.attach(&p.vm,&p.ring))return kIOReturnBadArgument;
     return p.client.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,40);
 }
+extern "C" volatile uint32_t native_adreno_import_policy;
 int main()
 {
+    /* The board's default leaves the cache maintenance of imports the GPU writes out; these tests count it, so it is on here. */
+    native_adreno_import_policy=0;
     /* A bad IB late in a multi-buffer request is identified before submission.
      * The same client must remain usable after the caller corrects it. */
     {
