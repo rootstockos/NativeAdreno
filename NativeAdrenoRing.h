@@ -81,6 +81,7 @@ class NativeAdrenoRing final {
     IOReturn poison();
     IOReturn writeWptr(uint32_t value);
     IOReturn readRptr(uint32_t *);
+    IOReturn pipeProgress(uint32_t pipe,uint32_t out[8]);
     uint32_t resetWords() const;
     IOReturn emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number);
     IOReturn emitFence(uint32_t at,uint32_t seqno,uint32_t *end);
@@ -191,7 +192,8 @@ public:
     /* a6xx_idle: the CP read every ring word (RPTR == WPTR), then RBBM_STATUS GPU_BUSY_IGN_AHB clear. */
     IOReturn idle(const NativeAdrenoRingClock *,uint32_t timeout_us);
     /* a6xx_progress's CP state: IB1 base (lo, hi), IB2 base (lo, hi), IB1 remaining and IB2 remaining dwords, each remaining count plus
-     * what the ROQ fetched but the SQE has not consumed (CP_ROQ_AVAIL_IB1/IB2 bits 31:16). */
+     * what the ROQ fetched but the SQE has not consumed (CP_ROQ_AVAIL_IB1/IB2 bits 31:16). On gen8 the BR pipe's, through the
+     * aperture. The registers are the CP's, whichever ring it runs: any ring object of the GPU answers for it. */
     IOReturn progressState(uint32_t out[6]);
     /* The same for the BV thread (the visibility pass of concurrent binning, which a6xx_progress does not read): CP_BV_RB_RPTR,
      * CP_BV_IB1_BASE low, CP_BV_IB2_BASE low, and the IB1 and IB2 dwords left, each plus what the BV ROQ fetched but has not consumed

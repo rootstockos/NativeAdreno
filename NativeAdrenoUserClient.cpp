@@ -2,7 +2,9 @@
 #include "NativeGpuTrace.h"
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoUserClient.h"
+#include "NativeAdrenoPool.h"
 #include "NativeAdrenoSubmitDiagnostic.h"
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/task.h>
 #include <sys/resource_private.h>   /* PRIO_DARWIN_GPU_*: the process's GPU role, set by the system */
 extern "C" volatile uint32_t native_adreno_trace_stage;
@@ -176,11 +178,22 @@ bool NativeAdrenoUserClient::ownRangeOutstanding() const
 {
     return (scoped_ || used_) && submit_->rangeOutstanding(queue_base_,NativeAdrenoQueueRange);
 }
+/* The display's side of compressed scanout (GopFramebuffer NativeLegacyDisplay.cpp; the memory's four words are its
+ * native_scan_ubwc::Memory). Absent on a board whose display does not have it. It takes only its own lock and the memory's. */
+struct NativeAdrenoScanMemory {
+    void *object;
+    bool (*hold)(void *);
+    void (*drop)(void *);
+    unsigned (*pages)(void *,uint64_t *out,unsigned most);
+};
+extern "C" int native_display_scan_twin(const void *owner,uint64_t screen,uint64_t twin,const NativeAdrenoScanMemory *memory,
+    const uint32_t *layout,uint32_t flags) __attribute__((weak_import));
 IOReturn NativeAdrenoUserClient::close()
 {
     if(!open_)return kIOReturnNotReady;
     if(liveObjects() || ownRangeOutstanding())return kIOReturnBusy;
     for(uint32_t i=1;i<queue_capacity_;++i)if(queues_[i].active)return kIOReturnBusy;
+    if(&native_display_scan_twin && stats_slot_==0) {const uint32_t none[6]={};const NativeAdrenoScanMemory no={};native_display_scan_twin(this,0,0,&no,none,4);}
     releaseEntries();index_.release();
     if(queues_)IODeleteData(queues_,Queue,queue_capacity_);
     queues_=nullptr;queue_capacity_=0;
@@ -562,18 +575,14 @@ IOReturn NativeAdrenoUserClient::submitInner(const NativeAdrenoAbiSubmit *reques
     vm_->setOwner(context_);
     submit_->nextOwner(proc_selfpid());
     if(native_adreno_perf) {
-        /* GPU time by process (NativeAdrenoSubmit::noteJobTime adds it up): the first processes to submit get a row with their name. */
+        /* GPU time by process (NativeAdrenoSubmit::noteJobTime adds it up). */
         const uint32_t pid=(uint32_t)proc_selfpid();
-        volatile uint32_t *procs=native_adreno_perf+NativeAdrenoPerfProcsAt;
-        for(unsigned r=0;r<NativeAdrenoPerfProcs-1;++r) {
-            volatile uint32_t *p=procs+r*NativeAdrenoPerfProcWords;
-            if(p[0]==pid)break;
-            if(!p[0]) {
-                char name[20]={};proc_selfname(name,sizeof name);
-                memcpy((void *)(p+1),name,sizeof name);
-                p[0]=pid;
-                break;
-            }
+        bool fresh;
+        volatile uint32_t *row=nativeAdrenoPerfProcRow(native_adreno_perf,pid,&fresh);
+        if(fresh) {
+            char name[20]={};proc_selfname(name,sizeof name);
+            memcpy((void *)(row+1),name,sizeof name);
+            row[0]=pid;
         }
     }
     submit_->nextIsCompositor(stats_slot_==0);
@@ -918,6 +927,75 @@ extern "C" {volatile uint32_t native_adreno_optime[15];}
 extern "C" {volatile uint32_t native_adreno_tiletime[16];}
 /* T60: the client's passes by size with the autotune's draws and samples passed (SetMetadata tagged FRAG, 16 words). */
 extern "C" {volatile uint32_t native_adreno_fragstats[16];}
+/* A descriptor stays wired as long as one prepare() is not completed, whatever the BO's own release does. */
+static bool scanHoldDescriptor(void *object)
+{
+    IOBufferMemoryDescriptor *memory=static_cast<IOBufferMemoryDescriptor *>(object);
+    if(memory->prepare()!=kIOReturnSuccess)return false;
+    memory->retain();
+    return true;
+}
+static void scanDropDescriptor(void *object)
+{
+    IOBufferMemoryDescriptor *memory=static_cast<IOBufferMemoryDescriptor *>(object);
+    memory->complete();
+    memory->release();
+}
+static unsigned scanDescriptorPages(void *object,uint64_t *out,unsigned most)
+{
+    IOBufferMemoryDescriptor *memory=static_cast<IOBufferMemoryDescriptor *>(object);
+    unsigned count=0;
+    while(count<most) {
+        IOByteCount length=0;
+        const uint64_t at=memory->getPhysicalSegment(IOByteCount(count)*4096,&length,kIOMemoryMapperNone);
+        if(!at || (at&4095) || length<4096)break;
+        for(IOByteCount i=0;i+4096<=length && count<most;i+=4096)out[count++]=at+i;
+    }
+    return count;
+}
+static bool scanHoldGrant(void *object) {NativeAdrenoPoolRetain(static_cast<NativeAdrenoPoolGrant *>(object));return true;}
+static void scanDropGrant(void *object) {NativeAdrenoPoolRelease(static_cast<NativeAdrenoPoolGrant *>(object));}
+static unsigned scanGrantPages(void *object,uint64_t *out,unsigned most)
+{
+    const NativeAdrenoPoolGrant *grant=static_cast<const NativeAdrenoPoolGrant *>(object);
+    unsigned count=0;
+    for(uint32_t r=0;r<grant->count;++r)
+        for(uint64_t i=0;i<grant->runs[r].bytes && count<most;i+=4096)out[count++]=grant->runs[r].physical+i;
+    return count;
+}
+/* The compositor's Metal driver about a screen surface it draws compressed (SetMetadata tagged SCAN). No handle: whether the display can
+ * show such frames at all. With one, the surface's imported BO, and ten words: 1, flags (1: the surface holds the frame itself, 2: forget
+ * the pair, 8: only whether the display shows this surface at all), the compressed BO's handle, then its pixels' offset, pixel and flag pitch, bytes, width and height. kIOReturnSuccess: the
+ * display shows the compressed copy; kIOReturnNotReady: not this frame; kIOReturnUnsupported: never. */
+IOReturn NativeAdrenoUserClient::scanTwin(const NativeAdrenoAbiMetadata *request)
+{
+    if(!&native_display_scan_twin || stats_slot_!=0)return kIOReturnUnsupported;
+    NativeAdrenoScanMemory memory={};
+    uint32_t words[10]={};
+    uint64_t screen=0,twin=0;
+    if(request->handle) {
+        if(request->bytes!=sizeof(words))return kIOReturnBadArgument;
+        memcpy(words,request->text,sizeof(words));
+        if(words[0]!=1)return kIOReturnUnsupported;
+        const Entry *surface=find(request->handle),*copy=find(words[2]|uint64_t(words[3])<<32);
+        if(!surface || !surface->memory.imported() || !surface->memory.spanCount())return kIOReturnBadArgument;
+        screen=surface->memory.spans()[0].physical;
+        if(!(words[1]&11)) {
+            if(!copy || copy->unreleasable || copy->memory.imported() || copy->memory.quarantined() ||
+               !(copy->memory.system() || copy->memory.pooled()) || !copy->memory.spanCount() || copy->memory.bytes()<words[7])return kIOReturnUnsupported;
+            twin=copy->memory.spans()[0].physical;
+            if(copy->memory.pooled()) {
+                memory={copy->memory.poolShare(),NativeAdrenoMemory::shareHold,NativeAdrenoMemory::shareDrop,NativeAdrenoMemory::sharePages};
+                if(!memory.object)return kIOReturnUnsupported;
+            }
+            else if(NativeAdrenoPoolGrant *grant=copy->memory.poolGrant())memory={grant,scanHoldGrant,scanDropGrant,scanGrantPages};
+            else if(IOBufferMemoryDescriptor *own=copy->memory.descriptor())memory={own,scanHoldDescriptor,scanDropDescriptor,scanDescriptorPages};
+            else return kIOReturnUnsupported;
+        }
+    } else if(request->bytes)return kIOReturnBadArgument;
+    const int answer=native_display_scan_twin(this,screen,twin,&memory,words+4,words[1]);
+    return answer==0?kIOReturnSuccess:answer==1?kIOReturnNotReady:kIOReturnUnsupported;
+}
 /* asteroids: NativeMetal's GPU time by encoder (SetMetadata tagged PASS, 16 words, about once a second per process), row 0 the render
  * server, row 1 every other client: [0] command buffers, [1] their us, [2] render passes, [3] their us, [4] passes with a clear, [5] us
  * until their clears were done, [6] passes of 1 MP or more, [7] their us, [8] passes under 0.1 MP, [9] their us, [10] render area in
@@ -926,6 +1004,7 @@ IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *requ
 {
     if(!request)return kIOReturnBadArgument;
     if(!open_)return kIOReturnNotReady;
+    if(request->reserved==0x5343414eu)return scanTwin(request);   /* SCAN */
     if(request->reserved==0x4353464eu) {   /* CSFN: a compute kernel's first 1024-thread dispatch (NativeAdrenoSubmit.h) */
         if(!native_adreno_perf)return kIOReturnSuccess;
         const uint32_t n=native_adreno_perf[NativeAdrenoPerfCsAt];

@@ -86,8 +86,9 @@ struct NativeAdrenoSubmitStats {
 /* native_adreno_perf (NativeAdrenoSubmit.cpp): PASS totals, the long-job capture count, the capture (IB1 up to 1024 dwords, the first
  * IB2 up to 256), then GPU time per process (NativeAdrenoPerfProcs rows: pid, 5 words of its name, then jobs, their us, jobs over 8 ms,
  * over 16 ms and the longest us, then from word 22 the 16 NativeMetal emitter counters it sent (SetMetadata EMIT) and from word
- * 38 its 16 GMEM tile counters (SetMetadata GTIL); the last row,
- * pid 0, holds every process without a row of its own), then the compute kernels that
+ * 38 its 16 GMEM tile counters (SetMetadata GTIL). Word 11 orders the rows by their last submission: when all are taken, the one
+ * unused for longest goes to the new process and its sums are gone. The last row,
+ * pid 0, holds the jobs of processes without a row of their own), then the compute kernels that
  * dispatched 1024-thread groups (NativeMetal SetMetadata CSFN): a count, then NativeAdrenoPerfCs rows of the pid and the 16 words sent;
  * then the long job's compute shader: SP_CS_BASE lo/hi, SP_CS_INSTR_SIZE, words read, then its words (up to NativeAdrenoPerfShaderMax);
  * last the most BO view memory per process name (NativeAdrenoPublish.cpp noteViewMapped): 16 rows of 5 words of name, peak KiB, views
@@ -100,6 +101,29 @@ enum : uint32_t {NativeAdrenoPerfLongIbAt=33,NativeAdrenoPerfIb1Max=1024,NativeA
     NativeAdrenoPerfViewsAt=NativeAdrenoPerfShaderAt+4+NativeAdrenoPerfShaderMax,NativeAdrenoPerfViews=16,NativeAdrenoPerfViewWords=8,
     NativeAdrenoPerfMaintAt=NativeAdrenoPerfViewsAt+NativeAdrenoPerfViews*NativeAdrenoPerfViewWords,
     NativeAdrenoPerfWords=NativeAdrenoPerfMaintAt+NativeAdrenoMaintRows*NativeAdrenoMaintRowWords};
+/* The row of process PID in the table above, called at each of its submissions with the caller holding the driver's lock. A new process
+ * gets a free row or the one unused for longest, cleared; *FRESH says so, and the caller then writes the name and last the pid. */
+static inline volatile uint32_t *nativeAdrenoPerfProcRow(volatile uint32_t *perf,uint32_t pid,bool *fresh)
+{
+    volatile uint32_t *const procs=perf+NativeAdrenoPerfProcsAt,*row=nullptr;
+    const uint32_t kUsed=11;
+    uint32_t newest=0;
+    *fresh=false;
+    for(unsigned r=0;r<NativeAdrenoPerfProcs-1;++r) {
+        volatile uint32_t *const p=procs+r*NativeAdrenoPerfProcWords;
+        if(p[0] && p[kUsed]>newest)newest=p[kUsed];
+        if(p[0]==pid)row=p;
+    }
+    if(row) {if(row[kUsed]!=newest)row[kUsed]=newest+1;return row;}
+    for(unsigned r=0;r<NativeAdrenoPerfProcs-1;++r) {
+        volatile uint32_t *const p=procs+r*NativeAdrenoPerfProcWords;
+        if(!row || p[kUsed]<row[kUsed])row=p;   /* 0 in a free one */
+    }
+    for(unsigned i=0;i<NativeAdrenoPerfProcWords;++i)row[i]=0;
+    row[kUsed]=newest+1;
+    *fresh=true;
+    return row;
+}
 class NativeAdrenoSubmit final {
 public:
     /* Everything the switch needs beyond the rings: the GPU's register window for the trigger registers, the GPU addresses of
@@ -185,18 +209,21 @@ private:
     bool last_stranded_=false;
     uint32_t recovery_info_[4]={};   /* the last recovery: the hung job's ring (9: none), each ring's newest fence, the ring the CP ran */
     /* A switch that cannot be made (the trigger refused, or the CP did not finish one in time) leaves the second ring's jobs without a
-     * CP to run them. The ring is then given up for good (preempt_dead_, with the reason) and the GPU restart replays what it holds on
-     * the first ring (stranded_: recover() starts from the oldest job that never ran). */
+     * CP to run them. The ring is then given up (preempt_dead_, with the reason) and the GPU restart replays what it holds on the first
+     * ring (stranded_: recover() starts from the oldest job that never ran). Only a switch that was late (reason 2) and then finishes
+     * without a restart gives the ring back (completeSwitch). */
     /* msm's DRM_MSM_HANGCHECK_DEFAULT_PERIOD: a job is judged only after it has waited one whole period. */
     enum : uint32_t {HangcheckPeriodUs=500000,LongJobCaptureUs=100000};
     enum : uint32_t {PreemptSwitchTimeoutUs=1000000,PreemptStrandedUs=2000000,
         PreemptAgingDefaultUs=20000,PreemptAgingMinUs=1000,PreemptAgingMaxUs=1000000,PreemptAgingSliceUs=2000,
         PreemptMinSliceDefaultUs=1200,PreemptMinSliceMaxUs=4000,
-        PreemptNudgeFirstUs=10000,PreemptNudgeSecondUs=50000,PreemptNudgeMax=2};   /* switch watchdog 1 s; ring-1 aging default 20 ms */
+        PreemptNudgeFirstUs=10000,PreemptNudgeSecondUs=50000,PreemptNudgeMax=2,
+        PreemptLookFirstUs=200000,PreemptLookUs=200000};   /* switch watchdog 1 s without progress; ring-1 aging default 20 ms */
     bool preempt_dead_=false,stranded_=false,aging_grant_=false;
     bool defer_submit_acquire_=false; /* When IRQ fencePass is active, submit() skips dc civac jobs */
     uint64_t low_service_us_=0,low_slice_until_=0;
     uint32_t dead_reason_=0,rescues_=0,recovery_epoch_=0;
+    uint32_t late_switches_=0,late_switch_us_=0;   /* switches that finished after PreemptSwitchTimeoutUs, and how long the last one took */
     /* M4.8 3D-4: 256-slot zero-heap GPU write generation table keyed by {first_pa, mid_pa, last_pa}.
      * overflow_gen starts at 1 and increments on slot eviction, incomplete fallback submit, or recovery/reset. */
     enum : uint32_t { SurfaceGenSlots = 256 };
@@ -214,6 +241,10 @@ private:
     void recordSurfaceWrites(const NativeAdrenoWriteTarget *writes,uint8_t count,bool complete);
     uint32_t preempt_aging_us_=PreemptAgingDefaultUs,preempt_min_slice_us_=PreemptMinSliceDefaultUs,preempt_nudges_=0;
     uint32_t dropped_jobs_=0;   /* jobs ended without retiring: their process's address space was out of use */
+    /* The switch in flight: the CP's words at the last look (progressState, bvProgressState), when that was, and when they last changed. */
+    uint32_t switch_cp_[6]={},switch_bv_[5]={};
+    uint64_t switch_look_us_=0,switch_moved_us_=0;
+    bool switchStands(uint32_t progress[6]);
     void markPreemptDead(uint32_t reason);
     void checkDisplayWatch(bool forceWake=false);
     NativeAdrenoRing *ringOfFence(uint32_t fence) const;
@@ -236,6 +267,7 @@ private:
     void noteStall(uint32_t observed,const NativeAdrenoRingClock *clock,uint32_t waited);
     /* A retired job's GPU time into native_adreno_job_time and the two job tables (stamped: NativeAdrenoRing::timeline's status). */
     void noteJobTime(const Job &job,uint32_t stamped,uint64_t start,uint64_t end);
+    void (*fault_look_)()=nullptr;
     /* noteStall's CP snapshot (native_adreno_stall, _stall_mem, _stall_ring), taken before the first stage acts. */
     void snapshot(uint32_t next,uint32_t waited,uint64_t now,uint64_t pending,NativeAdrenoRing *stalled);
     uint32_t stall_begin_cp_[6]{};   /* the CP's progress at the stalled fence's first timed-out wait */
@@ -251,6 +283,7 @@ private:
     IOReturn release(Job &,bool acquire_imports=true);
     IOReturn poison();
     int32_t next_owner_=0;
+    struct TableOwner {uint64_t table;int32_t pid;} table_owners_[64]{};   /* by ASID, the last submitter over each table */
     /* The clock of the last submission, for the time a job is seen retired (release has no clock of its own). */
     uint64_t (*clock_now_)(void *)=nullptr;void *clock_cookie_=nullptr;
 public:
@@ -263,6 +296,8 @@ public:
     bool lastRecoveryStranded() const {return last_stranded_;}
     uint32_t recoveryInfo(unsigned i) const {return i<4?recovery_info_[i]:0;}
     uint32_t deadReason() const {return preempt_dead_?dead_reason_:0;}
+    uint32_t lateSwitches() const {return late_switches_;}
+    uint32_t lateSwitchUs() const {return late_switch_us_;}
     uint32_t preemptAgingUs() const {return preempt_aging_us_;}
     /* The second ring and the switch between them. Both rings must be attached, their records and SMMU info pages mapped; the
      * caller keeps those buffers alive. `on` false keeps the second ring out of use (the first ring alone, as before). The rings
@@ -275,6 +310,12 @@ public:
     bool preemptIrq();
     /* Global completed prefix for scanout: later completions on another ring cannot skip pending work. */
     bool fenceProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings=nullptr);
+    /* The jobs that can have caused a fault that was not latched at the last look: those the CP has finished and that are not released
+     * yet, and the oldest unfinished one of each ring, which may run already. Oldest fence first; returns how many there are, also
+     * beyond room. look() runs before any finished job is released, so none of them is missing. */
+    struct FaultSuspect {uint32_t fence;int32_t owner;uint32_t ibs;uint8_t ring;bool done;};
+    size_t faultSuspects(FaultSuspect *out,size_t room);
+    void setFaultLook(void (*look)()) {fault_look_=look;}
     /* OPT-E1: global progress plus per-ring highest pending producer fence for a scanout surface
      * identified by physical pages (first_pa, mid_pa, last_pa). Falls back conservatively on any
      * job with !writes_complete or zero first_pa. */
@@ -370,6 +411,8 @@ public:
      * [9..12] the SMMU context's FSR, FAR lo, FAR hi, FSYNR0 as they read now (not cleared), [13] the ring the CP runs, [14] a switch
      * in flight, [15] the job's IB bytes. False when no active job has that fence. */
     bool hangDetail(uint32_t fence,uint32_t out[16]);
+    /* The process that last submitted over a table (TTBR0 as the bank holds it); 0 when it is not known. */
+    int32_t ownerOfTable(uint64_t ttbr0) const {const TableOwner &o=table_owners_[(ttbr0>>48)&63];return ttbr0 && o.table==ttbr0?o.pid:0;}
     /* A fault or hang retires the guilty fence and replays later jobs. A scheduling rescue replays every unfinished job from
      * oldest onward. fault_status selects fault recovery even when a ring switch stranded pending work. The guilty VM receives
      * noteHang; an unusable VM gets empty commands on replay. Callers serialize this with every other method. */

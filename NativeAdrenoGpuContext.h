@@ -8,10 +8,12 @@
  * command processor needs at fixed GPU addresses below the A740 GMEM window (UCHE_GMEM_RANGE_MIN 16 MiB):
  *   sqe      the SQE microcode without its first dword, as adreno_fw_create_bo copies it, R+X; 128 KiB holds both
  *            a740_sqe.fw and the A810's gen80300_sqe.fw (85,844 bytes)
- *   ring     ring buffer 0, 32 KiB, aligned to its size, R+W
- *   memptrs  msm_rbmemptrs layout: +0 rptr, +4 fence, +8 bv_rptr, +12 bv_fence, R+W
- *   pwrup    the a7xx power-up register list (cpu_gpu_lock header + pairs), R+W
+ *   ring     ring buffer 0, 32 KiB, aligned to its size, R+W, private
+ *   memptrs  msm_rbmemptrs layout: +0 rptr, +4 fence, +8 bv_rptr, +12 bv_fence, R+W, private
+ *   pwrup    the a7xx power-up register list (cpu_gpu_lock header + pairs), R+W, private
  *   scratch  one page the first submissions may write, R+W
+ * Private: only the CP's own privileged accesses reach it, not a program's IBs and shaders (msm's MSM_BO_MAP_PRIV); so are the
+ * preemption records, their SMMU info and the second ring's pages. The board must set CP_APRIV_CNTL before the first ring fetch.
  * All mappings are Normal non-cacheable (Linux maps kernel BOs write-combined) and outer shareable; the CPU must use
  * a matching non-cacheable view. Bank, ASID, SMR slots and stream IDs are caller inputs. Nothing is torn down. */
 enum : uint64_t {
@@ -39,6 +41,8 @@ enum : size_t {
     GpuPreemptRecordBytes=4608*1024,
     GpuBufferCount=11
 };
+/* Whether those pages are private (the boot argument gpu-private-pages, 1 by default), read once in bringUp. */
+extern "C" {extern volatile uint32_t native_adreno_private_pages;}
 struct NativeAdrenoGpuBuffer {uint64_t physical,bytes,iova;};
 /* One GPU process's own address space: a table of the kernel table's shape (the same 0..2^ias aperture and attributes) under its
  * own ASID, switched into the bank's TTBR0 while the GPU runs that process's work (NativeAdrenoSubmit table switching). The kernel
@@ -99,7 +103,9 @@ public:
     /* msm's handling of a GPU context fault before a restart (arm_smmu_context_fault, then msm_iommu_resume_translation with terminate):
      * a stalled transaction (FSR.SS) is terminated through CB_RESUME and the latched FSR written back. out[] = FSR, FAR lo, FAR hi,
      * FSYNR0 as found; FSR (its fault bits) 0 when no fault was latched. */
-    IOReturn endFault(uint32_t out[4]);
+    IOReturn endFault(uint32_t out[4],uint32_t *block=nullptr);   /* block: FSYNR1 */
+    /* A fault is latched in the bank (FSR's fault bits). Reads one register, clears nothing. */
+    bool faultLatched() const;
     /* The bank's TTBR0 as the SMMU holds it now. */
     IOReturn readTtbr0(uint64_t *out) const;
     /* A one-dword indirect buffer (CP_NOP) in the scratch page of p's address space, for the CP table-switch check. */

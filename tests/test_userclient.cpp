@@ -23,6 +23,16 @@ extern "C" uint32_t native_adreno_submit_count(void);
 extern "C" volatile uint32_t native_adreno_method_stats[20][4];
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 static std::vector<std::vector<uint64_t>> rejected;
+/* The display's side of compressed scanout, recorded. */
+struct NativeAdrenoScanMemory {void *object;bool (*hold)(void *);void (*drop)(void *);unsigned (*pages)(void *,uint64_t *,unsigned);};
+static struct {const void *owner;uint64_t screen,twin;NativeAdrenoScanMemory memory;uint32_t layout[6],flags;int answer,calls;} shown;
+extern "C" int native_display_scan_twin(const void *owner,uint64_t screen,uint64_t twin,const NativeAdrenoScanMemory *memory,
+    const uint32_t *layout,uint32_t flags)
+{
+    const int answer=shown.answer,calls=shown.calls+1;
+    shown={owner,screen,twin,*memory,{},flags,answer,calls};std::memcpy(shown.layout,layout,sizeof(shown.layout));
+    return answer;
+}
 extern "C" void native_adreno_submit_rejected(uint32_t stage,uint32_t index,uint32_t status,
     uint64_t handle,uint64_t iova,uint64_t bytes,uint64_t mapped_iova,uint64_t mapped_bytes,uint64_t detail)
 {
@@ -125,8 +135,11 @@ static int exposed(Path &p)
     if(p.execbuf.attach(&p.vm,&p.ring))return kIOReturnBadArgument;
     return p.client.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,40);
 }
+extern "C" volatile uint32_t native_adreno_import_policy;
 int main()
 {
+    /* The board's default leaves the cache maintenance of imports the GPU writes out; these tests count it, so it is on here. */
+    native_adreno_import_policy=0;
     /* A bad IB late in a multi-buffer request is identified before submission.
      * The same client must remain usable after the caller corrects it. */
     {
@@ -251,6 +264,50 @@ int main()
         CHECK(p.client.freeBo(&released)==kIOReturnSuccess);
         CHECK(p.client.liveObjects()==0 && !p.client.mapped(allocated.handle));
         CHECK(p.client.close()==kIOReturnSuccess);
+    }
+    /* Compressed scanout: the compositor alone names a screen surface and its compressed copy; the display can keep the copy's pages
+     * after the client has freed it. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoAbiMetadata scan{};scan.reserved=0x5343414e;
+        CHECK(p.client.setMetadata(&scan)==kIOReturnUnsupported && !shown.calls);   /* not the compositor */
+        p.client.setStatsSlot(0);
+        CHECK(p.client.setMetadata(&scan)==kIOReturnSuccess && shown.calls==1 && !shown.screen && !shown.flags && shown.owner==&p.client);
+        shown.answer=2;CHECK(p.client.setMetadata(&scan)==kIOReturnUnsupported);
+        void *task=reinterpret_cast<void *>(0x77);
+        NativeAdrenoAbiBoImport request{0x10000000,8*4096};NativeAdrenoAbiBoAllocReply surface{},copy{};
+        CHECK(p.client.importBo(&request,task,&surface)==kIOReturnSuccess);
+        NativeAdrenoAbiBoAlloc alloc{8*4096,12,0};CHECK(p.client.allocBo(&alloc,&copy)==kIOReturnSuccess);
+        const uint64_t surface_at=p.client.memoryOf(surface.handle)->spans()[0].physical,copy_at=p.client.memoryOf(copy.handle)->spans()[0].physical;
+        uint32_t words[10]={1,0,uint32_t(copy.handle),uint32_t(copy.handle>>32),4096,256,64,8*4096,64,64};
+        auto say=[&](uint64_t handle){scan.handle=handle;scan.bytes=sizeof(words);std::memcpy(scan.text,words,sizeof(words));return p.client.setMetadata(&scan);};
+        shown.answer=0;CHECK(say(surface.handle)==kIOReturnSuccess && shown.screen==surface_at && shown.twin==copy_at && !shown.flags);
+        CHECK(!std::memcmp(shown.layout,words+4,sizeof(shown.layout)));
+        shown.answer=1;CHECK(say(surface.handle)==kIOReturnNotReady);
+        shown.answer=2;CHECK(say(surface.handle)==kIOReturnUnsupported);
+        const int calls=shown.calls;shown.answer=0;
+        CHECK(say(copy.handle)==kIOReturnBadArgument);              /* not a surface */
+        CHECK(say(surface.handle+77)==kIOReturnBadArgument);
+        words[7]=8*4096+1;CHECK(say(surface.handle)==kIOReturnUnsupported);words[7]=8*4096;   /* larger than its memory */
+        words[2]=uint32_t(surface.handle);CHECK(say(surface.handle)==kIOReturnUnsupported);   /* an import is not ours to keep */
+        words[2]=0;CHECK(say(surface.handle)==kIOReturnUnsupported);
+        words[0]=2;CHECK(say(surface.handle)==kIOReturnUnsupported);words[0]=1;
+        scan.bytes=36;CHECK(p.client.setMetadata(&scan)==kIOReturnBadArgument && shown.calls==calls);
+        words[1]=1;CHECK(say(surface.handle)==kIOReturnSuccess && shown.flags==1 && shown.screen==surface_at && !shown.twin);
+        words[1]=8;shown.answer=1;CHECK(say(surface.handle)==kIOReturnNotReady && shown.flags==8 && shown.screen==surface_at && !shown.twin);shown.answer=0;
+        words[1]=0;words[2]=uint32_t(copy.handle);CHECK(say(surface.handle)==kIOReturnSuccess);
+        const NativeAdrenoScanMemory memory=shown.memory;uint64_t pages[9]={};
+        CHECK(memory.pages(memory.object,pages,8)==8 && pages[0]==copy_at);
+        for(unsigned i=0;i<8;++i)CHECK(pages[i] && !(pages[i]&4095));
+        CHECK(memory.pages(memory.object,pages,3)==3);
+        const unsigned alive=(unsigned)fixture.live.size();
+        CHECK(memory.hold(memory.object));
+        NativeAdrenoAbiBoFree gone{copy.handle};CHECK(p.client.freeBo(&gone)==kIOReturnSuccess);
+        CHECK(fixture.live.size()==alive);                          /* still held for the display */
+        memory.drop(memory.object);CHECK(fixture.live.size()==alive-1);
+        gone.handle=surface.handle;CHECK(p.client.freeBo(&gone)==kIOReturnSuccess);
+        CHECK(p.client.close()==kIOReturnSuccess && shown.flags==4 && shown.owner==&p.client);
+        shown={};
     }
     /* Host import: a caller's pages become a BO with scattered spans, map into the GPU, refuse a CPU-map token and the task-less
      * dispatch path, and unpin on free. */
@@ -816,6 +873,33 @@ int main()
         native_adreno_owned_coherent = saved_owned;
         native_adreno_import_rw_coherent = saved_imp;
         std::puts("PASS R5 Fix A: NativeAdrenoParamsImportRwCoherent query gating + WB-IS mapBo safety");
+    }
+    /* The same with a copy from the board's reserved pool: its extent waits for the display before another BO gets it. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);p.client.setStatsSlot(0);
+        CHECK(NativeAdrenoMemory::reservePool(40,64*4096)==kIOReturnSuccess);
+        if(NativeAdrenoUserClient::systemWriteCombined())CHECK(NativeAdrenoMemory::writeCombinePool()==kIOReturnSuccess);
+        void *task=reinterpret_cast<void *>(0x77);
+        NativeAdrenoAbiBoImport request{0x10000000,8*4096};NativeAdrenoAbiBoAllocReply surface{},copy{},next{};
+        NativeAdrenoAbiBoAlloc alloc{64*4096,12,0};
+        CHECK(p.client.importBo(&request,task,&surface)==kIOReturnSuccess && p.client.allocBo(&alloc,&copy)==kIOReturnSuccess);
+        CHECK(p.client.memoryOf(copy.handle)->pooled());
+        const uint64_t copy_at=p.client.memoryOf(copy.handle)->spans()[0].physical;
+        const uint32_t words[10]={1,0,uint32_t(copy.handle),uint32_t(copy.handle>>32),4096,256,64,8*4096,64,64};
+        NativeAdrenoAbiMetadata scan{};scan.reserved=0x5343414e;scan.handle=surface.handle;scan.bytes=sizeof(words);std::memcpy(scan.text,words,sizeof(words));
+        shown={};CHECK(p.client.setMetadata(&scan)==kIOReturnSuccess && shown.twin==copy_at && shown.memory.object);
+        const NativeAdrenoScanMemory memory=shown.memory;uint64_t pages[8]={};
+        CHECK(memory.pages(memory.object,pages,8)==8 && pages[0]==copy_at && pages[7]==copy_at+7*4096);
+        CHECK(memory.hold(memory.object));
+        NativeAdrenoAbiBoFree gone{copy.handle};CHECK(p.client.freeBo(&gone)==kIOReturnSuccess);
+        CHECK(p.client.allocBo(&alloc,&next)==kIOReturnSuccess && !p.client.memoryOf(next.handle)->pooled());   /* still held */
+        gone.handle=next.handle;CHECK(p.client.freeBo(&gone)==kIOReturnSuccess);
+        memory.drop(memory.object);
+        CHECK(p.client.allocBo(&alloc,&next)==kIOReturnSuccess && p.client.memoryOf(next.handle)->pooled() &&
+              p.client.memoryOf(next.handle)->spans()[0].physical==copy_at);
+        gone.handle=next.handle;CHECK(p.client.freeBo(&gone)==kIOReturnSuccess);
+        gone.handle=surface.handle;CHECK(p.client.freeBo(&gone)==kIOReturnSuccess);
+        CHECK(p.client.close()==kIOReturnSuccess);shown={};
     }
     std::printf("PASS: 1 complete user-client transaction with pre-submit wait, 1 CPU mapping lease block, 1 queue lifecycle block, 3 metadata refusals, 1 dispatched transaction, 6 dispatch size/argument refusals, 6 allocation refusals, 7 map refusals and 1 poisoned-commit retention case, 1 two-client shared-ring block with 8 scope/window refusals, 1 late-client first-scope block over software SMMU/CP peers\n");
 }

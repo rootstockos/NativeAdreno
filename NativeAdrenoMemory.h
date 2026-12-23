@@ -145,6 +145,13 @@ public:
     static IOReturn writeCombinePool();
     static size_t poolBytes();
     bool pooled() const {return pooled_;}
+    /* Another holder for a pooled BO's pages (the display shows them after the client has freed the BO): an object for the four calls
+     * below, null when all are taken. Taken under the gate like every call here, and nothing is held until shareHold(). Hold and drop are
+     * safe from any thread, the first hold under the gate; pages held when the BO is released return to the pool under the gate later. */
+    void *poolShare() const;
+    static bool shareHold(void *share);
+    static void shareDrop(void *share);
+    static unsigned sharePages(void *share,uint64_t *out,unsigned most);
     /* Memory pressure: the system could not give a user BO its memory (allocateSystem failed); cleared by the next one that succeeds.
      * Clients read it in Query and give their cached BOs back. */
     static bool memoryPressure();

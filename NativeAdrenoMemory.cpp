@@ -253,6 +253,41 @@ void poolGive(unsigned slot,size_t offset,size_t bytes)
     for(unsigned i=c.count;i>at;--i)c.free[i]=c.free[i-1];
     c.free[at]={offset,bytes};++c.count;
 }
+/* Extents another holder keeps (poolShare). holds alone changes outside the gate; an entry is free when it is 0 and no release waits. */
+struct PoolShare {uint32_t holds;bool released;unsigned slot;size_t offset,bytes;uint64_t physical;};
+PoolShare shares[16];
+bool shareHeld(const PoolShare &s) {return __atomic_load_n(&s.holds,__ATOMIC_ACQUIRE)!=0;}
+void shareSweep()
+{
+    for(PoolShare &s:shares)if(s.released && !shareHeld(s)) {poolGive(s.slot,s.offset,s.bytes);s.released=false;}
+}
+/* The BO's own release: its extent returns now, or once the last holder is gone. */
+void shareRelease(unsigned slot,size_t offset,size_t bytes)
+{
+    for(PoolShare &s:shares)if(shareHeld(s) && !s.released && s.slot==slot && s.offset==offset) {s.released=true;return;}
+    poolGive(slot,offset,bytes);
+}
+}
+void *NativeAdrenoMemory::poolShare() const
+{
+    if(!pooled_ || !span_count_)return nullptr;
+    PoolShare *made=nullptr;
+    for(PoolShare &s:shares) {
+        if(s.released)continue;
+        if(!shareHeld(s)) {if(!made)made=&s;continue;}
+        if(s.slot==pool_chunk_ && s.offset==pool_offset_)return &s;
+    }
+    if(made)*made={0,false,pool_chunk_,pool_offset_,NativeAdrenoCpuPageRound(bytes_),spans_[0].physical};
+    return made;
+}
+bool NativeAdrenoMemory::shareHold(void *share) {__atomic_fetch_add(&static_cast<PoolShare *>(share)->holds,1,__ATOMIC_ACQ_REL);return true;}
+void NativeAdrenoMemory::shareDrop(void *share) {__atomic_fetch_sub(&static_cast<PoolShare *>(share)->holds,1,__ATOMIC_ACQ_REL);}
+unsigned NativeAdrenoMemory::sharePages(void *share,uint64_t *out,unsigned most)
+{
+    const PoolShare &s=*static_cast<const PoolShare *>(share);
+    unsigned count=0;
+    for(size_t at=0;at<s.bytes && count<most;at+=4096)out[count++]=s.physical+at;
+    return count;
 }
 IOReturn NativeAdrenoMemory::reservePool(unsigned bits,size_t bytes)
 {
@@ -288,6 +323,7 @@ IOReturn NativeAdrenoMemory::allocatePooled(size_t bytes,unsigned bits,size_t bu
     const size_t backing=NativeAdrenoCpuPageRound(bytes);
     if(!backing)return kIOReturnBadArgument;
     unsigned slot=0;size_t offset=0;
+    shareSweep();
     if(!poolTake(backing,write_combined,&slot,&offset)) {native_adreno_pool_stats[2]=native_adreno_pool_stats[2]+1;return kIOReturnNoSpace;}
     const Chunk &c=pool.chunks[slot];
     spans_=IONewData(NativeAdrenoPhysicalSpan,1);
@@ -726,7 +762,7 @@ IOReturn NativeAdrenoMemory::release()
     if(system_) {noteSystem(-(int64_t)bytes_,owner_pid_);system_=false;}
     if(import_noted_) {noteImport(-(int64_t)bytes_,owner_pid_);import_noted_=false;}
     if(borrowed_) {borrowed_=false;prepared_=false;}
-    if(pooled_) {poolGive(pool_chunk_,pool_offset_,NativeAdrenoCpuPageRound(bytes_));pooled_=false;prepared_=false;pool_chunk_=0;pool_offset_=0;}
+    if(pooled_) {shareRelease(pool_chunk_,pool_offset_,NativeAdrenoCpuPageRound(bytes_));pooled_=false;prepared_=false;pool_chunk_=0;pool_offset_=0;}
     if(spans_)IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
     mapping_=nullptr;spans_=nullptr;bytes_=span_count_=span_capacity_=0;read_only_=false;owner_uncached_=false;synchronized_=false;
     return kIOReturnSuccess;

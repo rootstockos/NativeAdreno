@@ -547,6 +547,29 @@ const NativeAdrenoSubmit::Job *NativeAdrenoSubmit::pendingOn(unsigned index)
         if(job.active && job.ring==index && (int32_t)(job.fence-done)>0 && (!first || (int32_t)(job.fence-first->fence)<0))first=&job;
     return first;
 }
+/* Whether the switch in flight is given up: older than PreemptSwitchTimeoutUs, and over that time no look found the CP further on in the
+ * ring it leaves. A single job of a second and more is legal, and the CP switches when it comes to the job's end. The looks start only
+ * when the switch is late already (PreemptLookFirstUs) and lie PreemptLookUs apart, so an ordinary switch reads no register for them; at
+ * least two looks are compared, however late the first came. The CP's words are left in `progress`. */
+bool NativeAdrenoSubmit::switchStands(uint32_t progress[6])
+{
+    if(!preempt_.timedOut(PreemptLookFirstUs))return false;
+    const uint64_t now=clock_now_?clock_now_(clock_cookie_):0;
+    if(!now)return preempt_.timedOut(PreemptSwitchTimeoutUs);
+    if(switch_look_us_ && now-switch_look_us_<PreemptLookUs)return false;
+    uint32_t bv[5]={};
+    if(ring(0)->progressState(progress) || ring(0)->bvProgressState(bv)) {
+        /* Registers that cannot be read show no progress: the plain limit. */
+        return preempt_.timedOut(PreemptSwitchTimeoutUs);
+    }
+    const bool first=!switch_look_us_;
+    const bool moved=!first && (memcmp(switch_cp_,progress,sizeof(switch_cp_)) || memcmp(switch_bv_,bv,sizeof(switch_bv_)));
+    memcpy(switch_cp_,progress,sizeof(switch_cp_));memcpy(switch_bv_,bv,sizeof(switch_bv_));
+    switch_look_us_=now;
+    if(moved)switch_moved_us_=now;
+    if(first || moved)return false;
+    return preempt_.timedOut(PreemptSwitchTimeoutUs) && (!switch_moved_us_ || now-switch_moved_us_>PreemptSwitchTimeoutUs);
+}
 /* Switch by requested priority. Queue FIFO is preserved at submission; explicit cross-queue waits are resolved by the client.
  * IB handles describe command storage, not the resources it accesses, so they cannot prove dependencies. */
 void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
@@ -556,10 +579,10 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
     /* A switch the interrupt saw finish (or that finished while its handler could not take the lock) is taken first. */
     if(preempt_.inFlight()) {
         if(!completeSwitch()) {
-            /* The CP never finished a switch: no more are tried (the restart in recover() brings the CP back). */
-            if(!preempt_dead_ && preempt_.timedOut(PreemptSwitchTimeoutUs)) {
-                uint32_t progress[6]={};
-                (void)ring(0)->progressState(progress);
+            /* The CP has not finished a switch in time, and has not moved in the ring it leaves for as long: no more are tried until it does
+             * (completeSwitch) or recover() restarts the GPU. */
+            uint32_t progress[6]={};
+            if(!preempt_dead_ && switchStands(progress)) {
                 {
                     /* The CP's state at a switch it never finished, for the first two: the stall words (as native_adreno_stall), the
                      * switch control word and rings, then the ring's progress words. */
@@ -620,7 +643,7 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
         uint64_t ttbr0=0;
         if(incoming->executedTable(&ttbr0)) {markPreemptDead(5);return;}
         (void)NativeAdrenoPreempt::writeSmmuInfo(preempt_setup_.pages.smmu_cpu[i],ttbr0,uint32_t(ttbr0>>48),0);
-        if(preempt_.trigger(i,true)) {incoming->clearRestoreWptr();preempt_nudges_=0;aging_grant_=i==1 && high;ring(0)->setCurrent(false);ring(1)->setCurrent(false);return;}
+        if(preempt_.trigger(i,true)) {incoming->clearRestoreWptr();preempt_nudges_=0;switch_look_us_=switch_moved_us_=0;aging_grant_=i==1 && high;ring(0)->setCurrent(false);ring(1)->setCurrent(false);return;}
         /* The trigger itself refused (a register write failed): the second ring cannot be reached, so it is given up at once and the
          * jobs already queued on it are replayed by the restart the hang check asks for. */
         preempt_.noteSkipped();
@@ -642,8 +665,11 @@ bool NativeAdrenoSubmit::completeSwitch()
     if(now->restoreWptr()) {markPreemptDead(6);return false;}
     if(restored)preempt_.noteRestoredWptr();
     if(!preempt_.releaseKeepalive()) {markPreemptDead(7);return false;}
+    /* The second ring was served until now, when the CP leaves it as when it comes to it: its next wait (PreemptAgingUs) starts here. Counted
+     * from its arrival alone, a job longer than that wait left the ring due again at once, and the compositor's frame, just begun, had to
+     * let the next long job in first. */
+    low_service_us_=clock_now_?clock_now_(clock_cookie_):0;
     if(preempt_.loaded()==1) {
-        low_service_us_=clock_now_?clock_now_(clock_cookie_):0;
         uint32_t slice_us=aging_grant_?PreemptAgingSliceUs:0;
         if(!aging_grant_ && preempt_min_slice_us_ && !pendingOn(0)) {
             slice_us=preempt_min_slice_us_;
@@ -653,6 +679,14 @@ bool NativeAdrenoSubmit::completeSwitch()
         low_slice_until_=slice_us && low_service_us_?low_service_us_+slice_us:0;
     }
     aging_grant_=false;
+    /* The switch given up as too slow (reason 2) has finished after all: the ring it left was busy with one long job, and nothing is wrong
+     * with the CP. Without a restart nobody else would give the second ring back, and its waiting jobs, with everyone who waits for them,
+     * would stand still on an idle GPU. Every job is still on the ring it was sent to, so fences and surface generations stay as they are.
+     * A completion that failed above, and every other reason, leaves the ring given up. */
+    if(preempt_dead_ && dead_reason_==2) {
+        preempt_dead_=false;dead_reason_=0;stranded_=false;
+        ++late_switches_;late_switch_us_=preempt_.stats().last_us;
+    }
     return true;
 }
 bool NativeAdrenoSubmit::preemptIrq()
@@ -775,6 +809,27 @@ bool NativeAdrenoSubmit::fencePending(uint32_t fence)
     uint32_t done=0;
     if(!r || r->poisoned() || fence>r->lastSubmitted() || r->fenceValue(&done))return false;
     return done<fence;
+}
+size_t NativeAdrenoSubmit::faultSuspects(FaultSuspect *out,size_t room)
+{
+    size_t count=0;
+    if(!attached_ || poisoned_)return 0;
+    const Job *running[2]={};
+    auto add=[&](const Job &job,bool done) {
+        size_t at=count<room?count:room;
+        ++count;
+        while(at && (int32_t)(out[at-1].fence-job.fence)>0) {if(at<room)out[at]=out[at-1];--at;}
+        if(at<room)out[at]={job.fence,job.owner,(uint32_t)(job.word_count/4),job.ring,done};
+    };
+    for(const auto &job:jobs_) {
+        if(!job.active)continue;
+        NativeAdrenoRing *const r=ringOfFence(job.fence);
+        if(r && r->observeFence(job.fence,nullptr,0,nullptr)==NativeAdrenoRingFenceComplete) {add(job,true);continue;}
+        const Job *&first=running[job.ring<2?job.ring:0];
+        if(!first || (int32_t)(job.fence-first->fence)<0)first=&job;
+    }
+    for(const Job *job:running)if(job)add(*job,false);
+    return count;
 }
 IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRing *low,const PreemptSetup &setup,bool on)
 {
@@ -1157,6 +1212,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     if(clock && clock->now_us) {clock_now_=clock->now_us;clock_cookie_=clock->cookie;}
     job->level=&native_gpu_dcvs?native_gpu_dcvs[1]:0;
     job->owner=next_owner_;next_owner_=0;
+    if(vm) {const uint64_t table=vm->ttbr0();table_owners_[(table>>48)&63]={table,job->owner};}
     job->is_ws=is_ws;
     job->write_count=0;
     job->writes_complete=vm_->collectWriteTargets(pending_manifest_,job->writes,Job::JobWriteMax,&job->write_count);
@@ -1425,6 +1481,7 @@ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *cl
         noteStall(observed,clock,fence);
         return kIOReturnTimeout;
     }
+    if(fault_look_)fault_look_();
     IOReturn status=release(*job);
     if(status)return status;
     ++stats_.completed;
@@ -1456,6 +1513,7 @@ IOReturn NativeAdrenoSubmit::waitRange(uint64_t first,uint64_t count,const Nativ
 IOReturn NativeAdrenoSubmit::retireCompleted(bool skip_acquire_jobs)
 {
     if(!attached_ || poisoned_)return kIOReturnNotReady;
+    if(fault_look_)fault_look_();
     /* Batch consecutive completed fallback (full-VM) jobs on the same VM into a single
      * acquireImported() pass while keeping scoped manifest jobs on their minimal per-job path. */
     Job *fallback[8];
@@ -1543,6 +1601,7 @@ IOReturn NativeAdrenoSubmit::beginRetireCompleted(RetireBatch *batch)
     if(!batch)return kIOReturnBadArgument;
     *batch={};
     if(!attached_ || poisoned_)return kIOReturnNotReady;
+    if(fault_look_)fault_look_();
     bool ring_blocked[2]={false,false};
     for(const auto &job:jobs_)if(job.active && job.retiring)ring_blocked[job.ring<2?job.ring:0]=true;
     bool visited_blocked=false;
@@ -1667,10 +1726,14 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
     /* A job on a ring that the CP cannot reach: switching was given up (dead), or a second-ring job has waited so long that the
      * switch is not coming. The first ring's progress hides this from the check below, so it is judged on its own. */
     if(preemption()) {
-        if(preempt_.inFlight() && !preempt_dead_) {
+        if(preempt_.inFlight() || !preempt_dead_) {
             const uint32_t before_nudges=preempt_nudges_;
+            const auto before=preempt_.stats();
             driveSwitch(nullptr);
-            if(preempt_nudges_!=before_nudges)return kIOReturnSuccess;
+            /* Nudged, a switch only now seen as finished, or one asked for only now (the first ring went idle and nothing has looked since):
+             * the ring it brings in is judged at the next check. */
+            if(preempt_nudges_!=before_nudges || preempt_.stats().completed!=before.completed || preempt_.stats().triggers!=before.triggers)
+                return kIOReturnSuccess;
         }
         const uint64_t now=clock_now_?clock_now_(clock_cookie_):0;
         /* A busy high ring starves the low one by design (driveSwitch lets it through after PreemptAgingUs); only a low-ring job that waits

@@ -15,6 +15,18 @@ static const uint64_t kIovas[GpuBufferCount]={GpuSqeIova,GpuRingIova,GpuMemptrsI
     GpuPreemptRecordIova,GpuPreemptRecord1Iova,GpuPreemptSmmuIova,GpuPreemptSmmu1Iova,GpuRing1Iova,GpuMemptrs1Iova};
 static const size_t kBytes[GpuBufferCount]={GpuSqeBytes,GpuRingBytes,GpuPageBytes,GpuPageBytes,GpuPageBytes,
     GpuPreemptRecordBytes,GpuPreemptRecordBytes,GpuPageBytes,GpuPageBytes,GpuRingBytes,GpuPageBytes};
+/* What msm gives its kernel BOs. The SQE's instructions: read-only, open (adreno_fw_create_bo). The rings, the memptrs, the power-up
+ * list, the preemption records and SMMU info: MSM_BO_MAP_PRIV, the leaf's AP[1] clear. With hw_apriv (CP_APRIV_CNTL, which every
+ * board's hw init sets: 0x6f on BR, 0xf on the other pipes) the CP reads and writes them as privileged for the ring's own packets,
+ * the RPTR write-backs and the context save and restore; an IB's packets and every shader are unprivileged and fault instead. The
+ * scratch page stays open: probeBuffer runs an IB from it. gpu-private-pages=0 leaves all of them open, as they were. */
+extern "C" {volatile uint32_t native_adreno_private_pages=1;}
+static unsigned permissionsOf(unsigned buffer)
+{
+    if(buffer==0)return ArmSmmu4KRead|ArmSmmu4KExecute;
+    const bool open=buffer==4 || !native_adreno_private_pages;
+    return ArmSmmu4KRead|ArmSmmu4KWrite|(open?0u:unsigned(ArmSmmu4KPrivileged));
+}
 IOReturn NativeAdrenoGpuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,unsigned asid,const unsigned slots[2],
     const uint16_t sids[2],void (*progress)(uint32_t),NativeAdrenoGmuContextReport *report)
 {
@@ -97,9 +109,9 @@ IOReturn NativeAdrenoGpuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,uns
     }
     if(!status) {
         step(Map);
-        /* adreno_fw_create_bo maps the SQE MSM_BO_GPU_READONLY without NOEXEC; every other kernel BO read/write. */
+        {uint32_t on=1;if(PE_parse_boot_argn("gpu-private-pages",&on,sizeof on))native_adreno_private_pages=on!=0;}
         for(unsigned i=0;!status && i<GpuBufferCount;++i)
-            status=vm_.map(&buffers_[i],0,kIovas[i],i?3u:5u,0,2,&handles_[i]);
+            status=vm_.map(&buffers_[i],0,kIovas[i],permissionsOf(i),0,2,&handles_[i]);
         report->spans=uint32_t(vm_.spanCount());
     }
     if(!status) {
@@ -152,7 +164,7 @@ IOReturn NativeAdrenoGpuContext::createVm(NativeAdrenoProcessVm **out)
     }
     for(unsigned i=0;!status && i<GpuBufferCount;++i) {
         native_adreno_table_switches[7]=4+i;
-        status=p->vm_.map(&buffers_[i],0,kIovas[i],i?3u:5u,0,2,&p->handles_[i]);
+        status=p->vm_.map(&buffers_[i],0,kIovas[i],permissionsOf(i),0,2,&p->handles_[i]);
     }
     if(status) {
         native_adreno_table_switches[6]=uint32_t(status);
@@ -219,8 +231,9 @@ IOReturn NativeAdrenoGpuContext::clearFault(uint32_t fsr,uint32_t far[3])
     return kIOReturnSuccess;
 }
 extern "C" {extern volatile uint32_t native_adreno_global_fault[4];}
-IOReturn NativeAdrenoGpuContext::endFault(uint32_t out[4])
+IOReturn NativeAdrenoGpuContext::endFault(uint32_t out[4],uint32_t *block)
 {
+    if(block)*block=0;
     if(!out || !ready_)return kIOReturnBadArgument;
     out[0]=out[1]=out[2]=out[3]=0;
     const ArmSmmu4KIo *io=smmu_.ioHandle();
@@ -240,10 +253,20 @@ IOReturn NativeAdrenoGpuContext::endFault(uint32_t out[4])
     if(!out[0])return kIOReturnSuccess;
     if(io->read32(io->cookie,(size_t)offset+0x60,&out[1]) || io->read32(io->cookie,(size_t)offset+0x64,&out[2]) ||
         io->read32(io->cookie,(size_t)offset+0x68,&out[3]))return kIOReturnIOError;
+    if(block && io->read32(io->cookie,(size_t)offset+0x6c,block))return kIOReturnIOError;   /* FSYNR1 */
     /* CB_RESUME (0x08) bit 0 TnR: terminate the stalled transaction; the GPU sees an error response instead of waiting forever. */
     if((out[0]&(1u<<30)) && io->write32(io->cookie,(size_t)offset+0x08,1))return kIOReturnIOError;
     if(io->write32(io->cookie,(size_t)offset+0x58,out[0]) || io->barrier(io->cookie))return kIOReturnIOError;
     return kIOReturnSuccess;
+}
+bool NativeAdrenoGpuContext::faultLatched() const
+{
+    if(!ready_)return false;
+    NativeAdrenoSmmuContext &smmu=const_cast<NativeAdrenoSmmuContext &>(smmu_);
+    const ArmSmmu4KIo *io=smmu.ioHandle();
+    const uint64_t offset=smmu.stateHandle()->context_offset;
+    uint32_t fsr=0;
+    return offset && !io->read32(io->cookie,(size_t)offset+0x58,&fsr) && (fsr&~UINT32_C(0x600));
 }
 IOReturn NativeAdrenoGpuContext::readTtbr0(uint64_t *out) const
 {

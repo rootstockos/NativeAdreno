@@ -1770,7 +1770,7 @@ IOReturn NativeAdrenoVm::peekWordsUncached(uint64_t iova,uint32_t *out,size_t co
     }
     return kIOReturnBadArgument;
 }
-bool NativeAdrenoVm::leafPhysical(uint64_t target,uint64_t *physical) const
+bool NativeAdrenoVm::leafPhysical(uint64_t target,uint64_t *physical,uint64_t *word) const
 {
     if(!physical || !attached_)return false;
     for(const auto &region:regions_) {
@@ -1780,7 +1780,9 @@ bool NativeAdrenoVm::leafPhysical(uint64_t target,uint64_t *physical) const
             const volatile uint64_t *words=tables->pageMapping(p);
             for(size_t i=0;i<512;++i) {
                 const uint64_t d=words[i];
-                if((d&3)==3 && (d&UINT64_C(0x0000fffffffff000))==target) {*physical=tables->pagePhysical(p)+8*i;return true;}
+                if((d&3)==3 && (d&UINT64_C(0x0000fffffffff000))==target) {
+                    *physical=tables->pagePhysical(p)+8*i;if(word)*word=d;return true;
+                }
             }
         }
     }
