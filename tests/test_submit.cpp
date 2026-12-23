@@ -65,6 +65,7 @@ struct CpPeer {
     std::vector<uint32_t> writes;
     unsigned publish=0,acquire=0,barriers=0,fail_publish=0,fail_acquire=0,fail_barrier=0;
     bool fail_stall=false;
+    uint32_t pipes[4][0x100]={};   /* gen8: 0x0900..0x09ff behind CP_APERTURE_CNTL_HOST, by pipe */
     CpPeer():regs(0x10000,0){}
 };
 static CpPeer cp;
@@ -72,7 +73,9 @@ static uint64_t clock_us=0;
 static int cwrite(void *c,uint32_t reg,uint32_t v)
 {CHECK(c==&cp && reg<cp.regs.size());cp.regs[reg]=v;cp.writes.push_back(reg);return 0;}
 static int cread(void *c,uint32_t reg,uint32_t *v)
-{CHECK(c==&cp && v && reg<cp.regs.size());if(cp.fail_stall && reg==0x0210)return 1;*v=cp.regs[reg];return 0;}
+{CHECK(c==&cp && v && reg<cp.regs.size());if(cp.fail_stall && reg==0x0210)return 1;
+ const uint32_t pipe=cp.regs[0x081c]>>A810_CP_APERTURE_CNTL_HOST_PIPEID_SHIFT;
+ *v=pipe && pipe<4 && reg>=0x0900 && reg<0x0a00?cp.pipes[pipe][reg-0x0900]:cp.regs[reg];return 0;}
 static int cbarrier(void *c){CHECK(c==&cp);++cp.barriers;return cp.barriers==cp.fail_barrier;}
 static int cpublish(void *c,const volatile uint32_t *w,size_t bytes)
 {CHECK(c==&cp && w && (bytes==32768 || bytes==4096));++cp.publish;return cp.publish==cp.fail_publish;}
@@ -105,7 +108,7 @@ static void smmuReset(void)
     for(unsigned i=0;i<8;++i)mmio[(0xc00+4*i)/4]=0x20000;
     mmio[0x800/4]=1u<<31|9;mmio[0xc00/4]=3;
 }
-static int exposed(Path &p,bool write_combined=false)
+static int exposed(Path &p,bool write_combined=false,bool gen8=false)
 {
     smmuReset();cp=CpPeer{};clock_us=0;
     std::memset(ringmem,0xef,sizeof(ringmem));std::memset(fencemem,0,sizeof(fencemem));
@@ -127,6 +130,7 @@ static int exposed(Path &p,bool write_combined=false)
     if(p.object.allocate(8192,40,false,8192))return kIOReturnNoMemory;
     if(write_combined && p.object.makeWriteCombined())return kIOReturnNoMemory;
     if(p.vm.map(&p.object,0,0x800000,3,0,2,&p.handle))return kIOReturnBadArgument;
+    if(gen8 && p.ring.setRegisters(NativeAdrenoRegisterTable::gen8()))return kIOReturnBadArgument;
     if(p.ring.attach(&ringio,&ringcache,ringmem,sizeof(ringmem),0x100000,fencemem,sizeof(fencemem),0x108000))
         return kIOReturnBadArgument;
     return p.submit.attach(&p.vm,&p.ring);
@@ -414,6 +418,24 @@ int main()
         CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && hung);    /* still again */
         CHECK(native_adreno_stall_hang==2 && native_adreno_stall[18]==0x25);
         for(uint32_t reg:{0x0a66u,0x0a6du,0x0a70u,0x0a71u,0x0a74u,0x0a90u,0x0a91u})cp.regs[reg]=0;
+    }
+    /* The same on gen8, where the words are other registers, each pipe's own behind the aperture: a long job whose CP moves (the owner's Maps
+     * job: only the second IB's remaining words went down) is not called hung before its retries are spent, one that stands is. */
+    {
+        Path p;CHECK(exposed(p,false,true)==kIOReturnSuccess);
+        NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};
+        uint32_t fence=0;bool hung=true;
+        CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==1);
+        cp.pipes[1][4]=0x5501e80;
+        CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung);
+        cp.pipes[1][6]=0x2277;CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung);
+        cp.pipes[2][6]=0x0297;CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung);   /* only the visibility pipe moved */
+        CHECK(cp.regs[0x081c]==0);
+        fencemem[1]=1;CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung);
+        CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==2);
+        for(uint32_t reg:{0x0928u,0x092au,0x092du})cp.regs[reg]+=5;   /* what gen7 would look at */
+        CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && hung);
+        std::puts("PASS a gen8 CP that moves is not called hung, one that stands is");
     }
     /* msm restarts its hangcheck timer on every submission: a job that arrives after an idle stretch is not hung before it has waited a
      * whole period, even with the CP looking as it did at an earlier check (pooled IBs repeat addresses); still standing after one, it is. */

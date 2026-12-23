@@ -571,12 +571,31 @@ IOReturn NativeAdrenoRing::idle(const NativeAdrenoRingClock *clock,uint32_t time
         IODelay(10);
     }
 }
+/* gen8: one pipe's IB1 base lo/hi, IB2 base lo/hi, IB1 and IB2 remaining, CP_ROQ_AVAIL_IB1/IB2 (a6xx.xml A8XX), read with
+ * CP_APERTURE_CNTL_HOST at that pipe (1 BR, 2 BV). The A7XX numbers name other registers here, which never move with a job. The aperture
+ * goes back to 0 also after a failed read. Every run-time user of it holds the submission lock: the board's interrupt handler leaves it alone. */
+IOReturn NativeAdrenoRing::pipeProgress(uint32_t pipe,uint32_t out[8])
+{
+    static const uint32_t regs[8]={0x0900,0x0901,0x0904,0x0905,0x0902,0x0906,0x0919,0x091a};
+    if(io_.write32(io_.cookie,regs_->aperture,pipe<<regs_->aperture_pipe_shift))return kIOReturnIOError;
+    bool failed=false;
+    for(unsigned i=0;i<8 && !failed;++i)failed=io_.read32(io_.cookie,regs[i],&out[i])!=0;
+    if(io_.write32(io_.cookie,regs_->aperture,0))failed=true;
+    return failed?kIOReturnIOError:kIOReturnSuccess;
+}
 IOReturn NativeAdrenoRing::progressState(uint32_t out[6])
 {
     enum : uint32_t {Ib1Base=0x0928,Ib1Rem=0x092a,Ib2Base=0x092b,Ib2Rem=0x092d,RoqAvailIb1=0x0949,RoqAvailIb2=0x094a};
     if(!out)return kIOReturnBadArgument;
     if(!attached_)return kIOReturnNotReady;
     uint32_t roq1=0,roq2=0;
+    if(regs_->aperture) {
+        uint32_t words[8]={};
+        if(pipeProgress(1,words))return kIOReturnIOError;
+        for(unsigned i=0;i<4;++i)out[i]=words[i];
+        out[4]=words[4]+(words[6]>>16);out[5]=words[5]+(words[7]>>16);
+        return kIOReturnSuccess;
+    }
     if(io_.read32(io_.cookie,Ib1Base,&out[0]) || io_.read32(io_.cookie,Ib1Base+1,&out[1]) ||
         io_.read32(io_.cookie,Ib2Base,&out[2]) || io_.read32(io_.cookie,Ib2Base+1,&out[3]) ||
         io_.read32(io_.cookie,Ib1Rem,&out[4]) || io_.read32(io_.cookie,Ib2Rem,&out[5]) ||
@@ -588,10 +607,18 @@ IOReturn NativeAdrenoRing::bvProgressState(uint32_t out[5])
 {
     /* a6xx.xml (A7XX): CP_BV_RB_RPTR 0x0a66, CP_BV_IB1_BASE 0x0a6d, CP_BV_IB1_REM_SIZE 0x0a70, CP_BV_IB2_BASE 0x0a71,
      * CP_BV_IB2_REM_SIZE 0x0a74, CP_BV_ROQ_AVAIL_IB1 0x0a90, CP_BV_ROQ_AVAIL_IB2 0x0a91. */
-    enum : uint32_t {BvRptr=0x0a66,BvIb1Base=0x0a6d,BvIb1Rem=0x0a70,BvIb2Base=0x0a71,BvIb2Rem=0x0a74,BvRoqAvailIb1=0x0a90,BvRoqAvailIb2=0x0a91};
+    enum : uint32_t {BvRptr=0x0a66,BvIb1Base=0x0a6d,BvIb1Rem=0x0a70,BvIb2Base=0x0a71,BvIb2Rem=0x0a74,BvRoqAvailIb1=0x0a90,BvRoqAvailIb2=0x0a91,
+        Gen8BvRptr=0x080a};   /* A8XX CP_RB_RPTR_BV, not per pipe */
     if(!out)return kIOReturnBadArgument;
     if(!attached_)return kIOReturnNotReady;
     uint32_t roq1=0,roq2=0;
+    if(regs_->aperture) {
+        uint32_t words[8]={};
+        if(io_.read32(io_.cookie,Gen8BvRptr,&out[0]) || pipeProgress(2,words))return kIOReturnIOError;
+        out[1]=words[0];out[2]=words[2];
+        out[3]=words[4]+(words[6]>>16);out[4]=words[5]+(words[7]>>16);
+        return kIOReturnSuccess;
+    }
     if(io_.read32(io_.cookie,BvRptr,&out[0]) || io_.read32(io_.cookie,BvIb1Base,&out[1]) || io_.read32(io_.cookie,BvIb2Base,&out[2]) ||
         io_.read32(io_.cookie,BvIb1Rem,&out[3]) || io_.read32(io_.cookie,BvIb2Rem,&out[4]) ||
         io_.read32(io_.cookie,BvRoqAvailIb1,&roq1) || io_.read32(io_.cookie,BvRoqAvailIb2,&roq2))return kIOReturnIOError;

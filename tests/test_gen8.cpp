@@ -100,6 +100,22 @@ int main()
         fencemem[1]=1;
         NativeAdrenoRingClock clock{&peer,nullptr,nullptr};
         CHECK(ring.wait(1,&clock,1000,nullptr)==NativeAdrenoRingFenceComplete);
+        /* Where the CP is (the hang check's progress): the A8XX numbers of each pipe, the ROQ's fetched words added, and not one A7XX number. */
+        {
+            const auto via=[](uint32_t pipe,uint32_t reg) {return ((pipe<<gen8->aperture_pipe_shift)<<4)^reg;};
+            uint32_t br[6]={},bv[5]={};
+            peer.reads.clear();peer.regs[0x080a]=0x77;
+            CHECK(ring.progressState(br)==kIOReturnSuccess && peer.aperture==0);
+            CHECK(br[0]==via(1,0x0900) && br[1]==via(1,0x0901) && br[2]==via(1,0x0904) && br[3]==via(1,0x0905));
+            CHECK(br[4]==via(1,0x0902)+(via(1,0x0919)>>16) && br[5]==via(1,0x0906)+(via(1,0x091a)>>16));
+            CHECK(ring.bvProgressState(bv)==kIOReturnSuccess && peer.aperture==0);
+            CHECK(bv[0]==0x77 && bv[1]==via(2,0x0900) && bv[2]==via(2,0x0904));
+            CHECK(bv[3]==via(2,0x0902)+(via(2,0x0919)>>16) && bv[4]==via(2,0x0906)+(via(2,0x091a)>>16));
+            for(auto &r:peer.reads)CHECK(r.first==0x080a || (r.first>=0x0900 && r.first<=0x091a && r.second));
+            peer.reads.clear();peer.fail_read=3;
+            CHECK(ring.progressState(br)==kIOReturnIOError && peer.aperture==0 && !ring.poisoned());
+            peer.fail_read=0;
+        }
         /* A framed submission with the context entry: the gen8 SRAM init, then the slice SRAM init, and the wait on
          * the gen8 status register; two words longer than gen7's 11+26 prologue. */
         std::memset(ringmem,0,sizeof(ringmem));
