@@ -86,8 +86,9 @@ struct NativeAdrenoSubmitStats {
 /* native_adreno_perf (NativeAdrenoSubmit.cpp): PASS totals, the long-job capture count, the capture (IB1 up to 1024 dwords, the first
  * IB2 up to 256), then GPU time per process (NativeAdrenoPerfProcs rows: pid, 5 words of its name, then jobs, their us, jobs over 8 ms,
  * over 16 ms and the longest us, then from word 22 the 16 NativeMetal emitter counters it sent (SetMetadata EMIT) and from word
- * 38 its 16 GMEM tile counters (SetMetadata GTIL); the last row,
- * pid 0, holds every process without a row of its own), then the compute kernels that
+ * 38 its 16 GMEM tile counters (SetMetadata GTIL). Word 11 orders the rows by their last submission: when all are taken, the one
+ * unused for longest goes to the new process and its sums are gone. The last row,
+ * pid 0, holds the jobs of processes without a row of their own), then the compute kernels that
  * dispatched 1024-thread groups (NativeMetal SetMetadata CSFN): a count, then NativeAdrenoPerfCs rows of the pid and the 16 words sent;
  * then the long job's compute shader: SP_CS_BASE lo/hi, SP_CS_INSTR_SIZE, words read, then its words (up to NativeAdrenoPerfShaderMax);
  * last the most BO view memory per process name (NativeAdrenoPublish.cpp noteViewMapped): 16 rows of 5 words of name, peak KiB, views
@@ -100,6 +101,29 @@ enum : uint32_t {NativeAdrenoPerfLongIbAt=33,NativeAdrenoPerfIb1Max=1024,NativeA
     NativeAdrenoPerfViewsAt=NativeAdrenoPerfShaderAt+4+NativeAdrenoPerfShaderMax,NativeAdrenoPerfViews=16,NativeAdrenoPerfViewWords=8,
     NativeAdrenoPerfMaintAt=NativeAdrenoPerfViewsAt+NativeAdrenoPerfViews*NativeAdrenoPerfViewWords,
     NativeAdrenoPerfWords=NativeAdrenoPerfMaintAt+NativeAdrenoMaintRows*NativeAdrenoMaintRowWords};
+/* The row of process PID in the table above, called at each of its submissions with the caller holding the driver's lock. A new process
+ * gets a free row or the one unused for longest, cleared; *FRESH says so, and the caller then writes the name and last the pid. */
+static inline volatile uint32_t *nativeAdrenoPerfProcRow(volatile uint32_t *perf,uint32_t pid,bool *fresh)
+{
+    volatile uint32_t *const procs=perf+NativeAdrenoPerfProcsAt,*row=nullptr;
+    const uint32_t kUsed=11;
+    uint32_t newest=0;
+    *fresh=false;
+    for(unsigned r=0;r<NativeAdrenoPerfProcs-1;++r) {
+        volatile uint32_t *const p=procs+r*NativeAdrenoPerfProcWords;
+        if(p[0] && p[kUsed]>newest)newest=p[kUsed];
+        if(p[0]==pid)row=p;
+    }
+    if(row) {if(row[kUsed]!=newest)row[kUsed]=newest+1;return row;}
+    for(unsigned r=0;r<NativeAdrenoPerfProcs-1;++r) {
+        volatile uint32_t *const p=procs+r*NativeAdrenoPerfProcWords;
+        if(!row || p[kUsed]<row[kUsed])row=p;   /* 0 in a free one */
+    }
+    for(unsigned i=0;i<NativeAdrenoPerfProcWords;++i)row[i]=0;
+    row[kUsed]=newest+1;
+    *fresh=true;
+    return row;
+}
 class NativeAdrenoSubmit final {
 public:
     /* Everything the switch needs beyond the rings: the GPU's register window for the trigger registers, the GPU addresses of

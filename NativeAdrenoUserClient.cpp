@@ -575,18 +575,14 @@ IOReturn NativeAdrenoUserClient::submitInner(const NativeAdrenoAbiSubmit *reques
     vm_->setOwner(context_);
     submit_->nextOwner(proc_selfpid());
     if(native_adreno_perf) {
-        /* GPU time by process (NativeAdrenoSubmit::noteJobTime adds it up): the first processes to submit get a row with their name. */
+        /* GPU time by process (NativeAdrenoSubmit::noteJobTime adds it up). */
         const uint32_t pid=(uint32_t)proc_selfpid();
-        volatile uint32_t *procs=native_adreno_perf+NativeAdrenoPerfProcsAt;
-        for(unsigned r=0;r<NativeAdrenoPerfProcs-1;++r) {
-            volatile uint32_t *p=procs+r*NativeAdrenoPerfProcWords;
-            if(p[0]==pid)break;
-            if(!p[0]) {
-                char name[20]={};proc_selfname(name,sizeof name);
-                memcpy((void *)(p+1),name,sizeof name);
-                p[0]=pid;
-                break;
-            }
+        bool fresh;
+        volatile uint32_t *row=nativeAdrenoPerfProcRow(native_adreno_perf,pid,&fresh);
+        if(fresh) {
+            char name[20]={};proc_selfname(name,sizeof name);
+            memcpy((void *)(row+1),name,sizeof name);
+            row[0]=pid;
         }
     }
     submit_->nextIsCompositor(stats_slot_==0);
