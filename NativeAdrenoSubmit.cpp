@@ -1700,11 +1700,14 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
     /* A job on a ring that the CP cannot reach: switching was given up (dead), or a second-ring job has waited so long that the
      * switch is not coming. The first ring's progress hides this from the check below, so it is judged on its own. */
     if(preemption()) {
-        if(preempt_.inFlight()) {
-            const uint32_t before_nudges=preempt_nudges_,before_completed=preempt_.stats().completed;
+        if(preempt_.inFlight() || !preempt_dead_) {
+            const uint32_t before_nudges=preempt_nudges_;
+            const auto before=preempt_.stats();
             driveSwitch(nullptr);
-            /* Nudged, or a switch only now seen as finished: the ring it brought in is judged at the next check. */
-            if(preempt_nudges_!=before_nudges || preempt_.stats().completed!=before_completed)return kIOReturnSuccess;
+            /* Nudged, a switch only now seen as finished, or one asked for only now (the first ring went idle and nothing has looked since):
+             * the ring it brings in is judged at the next check. */
+            if(preempt_nudges_!=before_nudges || preempt_.stats().completed!=before.completed || preempt_.stats().triggers!=before.triggers)
+                return kIOReturnSuccess;
         }
         const uint64_t now=clock_now_?clock_now_(clock_cookie_):0;
         /* A busy high ring starves the low one by design (driveSwitch lets it through after PreemptAgingUs); only a low-ring job that waits

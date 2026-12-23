@@ -917,6 +917,23 @@ int main()
             refuse=false;CHECK(!p.submit.preemptIrq() && p.submit.preemptDead());
         }
         std::puts("PASS a switch that finishes after its limit gives the second ring back");
+        /* 7. A long second-ring job that the first ring interrupted, older than PreemptStrandedUs when the first ring goes idle, and the hang
+         * check is the first to look: the switch back has not been asked for yet, so the ring is not out of reach. */
+        {
+            Path p;NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
+            makePair(p,low,lowmem,sizeof(lowmem),lowfence,sizeof(lowfence),rec,info);
+            NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t l=0,h=0;bool hung=true;
+            cp.regs[0x0210]=0x800001;clock_us=100;
+            p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&l,&ringclock)==0);
+            finishSwitch();CHECK(p.submit.preemptIrq() && low.current());
+            clock_us+=2000;p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&h,&ringclock)==0 && (cp.regs[0x08a0]&1));
+            finishSwitch();CHECK(p.submit.preemptIrq() && p.ring.current() && !(cp.regs[0x08a0]&1));
+            clock_us+=2100000;fencemem[1]=h;
+            CHECK(p.submit.hangCheck(&hung)==0 && !hung && p.submit.deadReason()==0 && (cp.regs[0x08a0]&1));
+            finishSwitch();CHECK(p.submit.preemptIrq() && low.current());
+            lowfence[1]=l;CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==0);
+        }
+        std::puts("PASS the hang check asks for a switch before it calls a ring out of reach");
         /* M4.8 Component C: lock-free display fence-watch hooks (per-surface ring wake, global wake,
          * one-shot delivery, disarm, Dekker already-done wake, and recovery force-wake). */
         {
