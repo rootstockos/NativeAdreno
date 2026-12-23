@@ -15,6 +15,12 @@ struct Call {void *mapping;size_t bytes;unsigned op;};
 static std::vector<Call> calls;
 IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
 {CHECK(mapping && bytes && op<=NativeAdrenoInvalidate);calls.push_back({mapping,bytes,(unsigned)op});return kIOReturnSuccess;}
+static int test_private_pages=-1;   /* the boot argument, -1: not given */
+extern "C" boolean_t PE_parse_boot_argn(const char *name,void *out,int bytes)
+{
+    if(test_private_pages<0 || std::strcmp(name,"gpu-private-pages") || bytes!=4)return 0;
+    std::memcpy(out,&test_private_pages,4);return 1;
+}
 #define SMMU_BYTES 0x40000
 alignas(8) static uint32_t mmio[SMMU_BYTES/4];
 static void reset()
@@ -41,6 +47,17 @@ static unsigned onBuffers(const NativeAdrenoGpuContext &context,size_t first,uns
         if(calls[c].mapping==context.buffer(i).mapping() && calls[c].op==op)++found;
     return found;
 }
+/* A mapped buffer's permissions as the SMMU reads them, from the first page's leaf descriptor: AP[1] (bit 6) set lets unprivileged
+ * accesses in, AP[2] (bit 7) makes it read-only, XN and PXN (53, 54) forbid execution. */
+static void checkLeaves(const NativeAdrenoGpuContext &context,const NativeAdrenoVm &vm,bool all_open)
+{
+    for(unsigned i=0;i<GpuBufferCount;++i) {
+        uint64_t at=0,leaf=0;
+        CHECK(vm.leafPhysical(context.buffer(i).spans()[0].physical,&at,&leaf));
+        const bool open=all_open || i==0 || i==4;   /* the SQE's instructions and the scratch page */
+        CHECK(((leaf>>6)&1)==(open?1u:0u) && ((leaf>>7)&1)==(i?0u:1u) && ((leaf>>53)&3)==(i?3u:0u));
+    }
+}
 int main()
 {
     const ArmSmmu4KIo io{mmio,SMMU_BYTES,read32,read64,write32,write64,barrier};
@@ -52,7 +69,7 @@ int main()
     CHECK(context.bringUp(&io,0,2,slots,sids,nullptr,&report)==kIOReturnSuccess && context.ready());
     size_t kib=0;
     for(unsigned i=0;i<GpuBufferCount;++i) {CHECK(context.buffer(i).synchronized());kib+=context.buffer(i).bytes()>>10;}
-    CHECK(kib==8548);   /* what every submission used to clean and invalidate in each process table */
+    CHECK(kib==9432);   /* what every submission used to clean and invalidate in each process table */
     /* Each buffer: the zero fill cleaned, then cleaned and dropped as it is declared; the map into the kernel table adds nothing. */
     CHECK(onBuffers(context,0,NativeAdrenoClean)==GpuBufferCount && onBuffers(context,0,NativeAdrenoCleanInvalidate)==GpuBufferCount &&
         onBuffers(context,0,NativeAdrenoInvalidate)==0);
@@ -64,6 +81,7 @@ int main()
     CHECK(context.createVm(&space)==kIOReturnSuccess && space && space->vm() && space->vm()->objectCount()==GpuBufferCount);
     for(unsigned op=NativeAdrenoClean;op<=NativeAdrenoInvalidate;++op)CHECK(onBuffers(context,mark,op)==0);
     CHECK(native_adreno_sync_skips[0]==2*GpuBufferCount);
+    checkLeaves(context,*context.vm(),false);checkLeaves(context,*space->vm(),false);
     /* A submission's pass over that table: nothing to visit, eleven mappings left alone. */
     const uint64_t left=native_adreno_maint_kind[NativeAdrenoKindDriver][2],visited=native_adreno_maint_walk[1];
     mark=calls.size();
@@ -91,7 +109,18 @@ int main()
     mark=calls.size();
     CHECK(context.destroyVm(space)==kIOReturnSuccess && onBuffers(context,mark,NativeAdrenoInvalidate)==GpuBufferCount-1);
     native_adreno_maint_all=0;
-    std::printf("PASS: GPU context bring-up declares its 11 buffers (8548 KiB) synchronized; a process address space maps, submits over "
+    /* gpu-private-pages=0: a second bring-up leaves every buffer open, in both kinds of table. */
+    {
+        reset();test_private_pages=0;
+        static NativeAdrenoGpuContext open;
+        CHECK(open.bringUp(&io,0,2,slots,sids,nullptr,&report)==kIOReturnSuccess && open.enableSwitching()==kIOReturnSuccess);
+        CHECK(!native_adreno_private_pages && open.createVm(&space)==kIOReturnSuccess);
+        checkLeaves(open,*open.vm(),true);checkLeaves(open,*space->vm(),true);
+        CHECK(open.destroyVm(space)==kIOReturnSuccess);
+    }
+    std::printf("PASS: rings, memptrs, power-up list and preemption records are private in the kernel's and a process's table, the SQE and "
+        "the scratch page are not; gpu-private-pages=0 opens them\n");
+    std::printf("PASS: GPU context bring-up declares its 11 buffers (9432 KiB) synchronized; a process address space maps, submits over "
         "and unmaps them with no CPU cache maintenance; the probe cleans the page it stored into; gpu-maint-all restores the passes\n");
 }
 IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,size_t count,bool){return spans && count?kIOReturnSuccess:kIOReturnBadArgument;}

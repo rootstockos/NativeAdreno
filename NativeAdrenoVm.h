@@ -314,8 +314,9 @@ public:
     /* The same after cleaning and invalidating the CPU cache lines over the words: a BO zeroed through the kernel's cacheable mapping keeps
      * clean lines of those zeros there, which a plain read returns instead of what the client wrote through its own mapping since. */
     IOReturn peekWordsUncached(uint64_t iova,uint32_t *out,size_t count) const;
-    /* The physical address of the leaf descriptor that maps the page at target (the table walk coherence proof); false when none does. */
-    bool leafPhysical(uint64_t target,uint64_t *physical) const;
+    /* The physical address of the leaf descriptor that maps the page at target (the table walk coherence proof); false when none does.
+     * word, when given, gets the descriptor itself. */
+    bool leafPhysical(uint64_t target,uint64_t *physical,uint64_t *word=nullptr) const;
     /* The context bank's fault record for the board log: FSR, FAR (lo, hi) and FSYNR0. Reads only; never clears a fault. */
     IOReturn faultState(uint32_t out[4]) const;
     /* Map handles count up and are never reused, so they order mappings in time: the next one, and the one over a GPU address (0: none). */

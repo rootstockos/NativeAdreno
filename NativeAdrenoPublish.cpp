@@ -2069,6 +2069,8 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.input_bits=input_bits;g.output_bits=output_bits;
     /* Per-process address spaces: without table switching every user connection would be refused (createVm needs it). */
     g.context=NativeAdrenoGpuContextObject();
+    if(g.context)IOLog("[gpu pages] rings, fences, power-up list and preemption records: %s\n",native_adreno_private_pages?
+        "private to the command processor":"open to every GPU program (gpu-private-pages=0)");
     IOReturn switching=g.context?g.context->enableSwitching():kIOReturnNotReady;
     if(!switching)switching=submit->setTableSwitching(tableMode(),
         [](void *cookie,uint64_t ttbr0)->IOReturn {return static_cast<NativeAdrenoGpuContext *>(cookie)->writeTtbr0(ttbr0);},g.context);
