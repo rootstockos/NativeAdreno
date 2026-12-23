@@ -217,7 +217,8 @@ private:
     enum : uint32_t {PreemptSwitchTimeoutUs=1000000,PreemptStrandedUs=2000000,
         PreemptAgingDefaultUs=20000,PreemptAgingMinUs=1000,PreemptAgingMaxUs=1000000,PreemptAgingSliceUs=2000,
         PreemptMinSliceDefaultUs=1200,PreemptMinSliceMaxUs=4000,
-        PreemptNudgeFirstUs=10000,PreemptNudgeSecondUs=50000,PreemptNudgeMax=2};   /* switch watchdog 1 s; ring-1 aging default 20 ms */
+        PreemptNudgeFirstUs=10000,PreemptNudgeSecondUs=50000,PreemptNudgeMax=2,
+        PreemptLookFirstUs=200000,PreemptLookUs=200000};   /* switch watchdog 1 s without progress; ring-1 aging default 20 ms */
     bool preempt_dead_=false,stranded_=false,aging_grant_=false;
     bool defer_submit_acquire_=false; /* When IRQ fencePass is active, submit() skips dc civac jobs */
     uint64_t low_service_us_=0,low_slice_until_=0;
@@ -240,6 +241,10 @@ private:
     void recordSurfaceWrites(const NativeAdrenoWriteTarget *writes,uint8_t count,bool complete);
     uint32_t preempt_aging_us_=PreemptAgingDefaultUs,preempt_min_slice_us_=PreemptMinSliceDefaultUs,preempt_nudges_=0;
     uint32_t dropped_jobs_=0;   /* jobs ended without retiring: their process's address space was out of use */
+    /* The switch in flight: the CP's words at the last look (progressState, bvProgressState), when that was, and when they last changed. */
+    uint32_t switch_cp_[6]={},switch_bv_[5]={};
+    uint64_t switch_look_us_=0,switch_moved_us_=0;
+    bool switchStands(uint32_t progress[6]);
     void markPreemptDead(uint32_t reason);
     void checkDisplayWatch(bool forceWake=false);
     NativeAdrenoRing *ringOfFence(uint32_t fence) const;

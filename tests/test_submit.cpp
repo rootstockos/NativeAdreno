@@ -606,7 +606,8 @@ int main()
         p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&high_fence,&ringclock)==0);
         CHECK(cp.regs[0x08a0]&1);                                                    /* the switch back, which never finishes */
         const uint32_t timeouts=native_adreno_switch_timeouts;
-        clock_us+=1100000;
+        clock_us+=500000;CHECK(p.submit.retireCompleted()==0 && native_adreno_switch_timeouts==timeouts);   /* the CP's words, to compare with */
+        clock_us+=600000;
         for(unsigned i=0;i<3;++i)CHECK(p.submit.retireCompleted()==0);
         CHECK(native_adreno_switch_timeouts==timeouts+1);
         bool hung=false;
@@ -885,7 +886,8 @@ int main()
             bool hung=true;
             CHECK(p.submit.hangCheck(&hung)==0 && !hung);
             const uint32_t epoch=p.submit.recoveryEpoch();
-            clock_us+=1100000;CHECK(p.submit.hangCheck(&hung)==0 && hung && p.submit.deadReason()==2);
+            clock_us+=500000;CHECK(p.submit.retireCompleted()==0 && p.submit.deadReason()==0);
+            clock_us+=600000;CHECK(p.submit.hangCheck(&hung)==0 && hung && p.submit.deadReason()==2);
             CHECK(native_adreno_stall[0]==c && native_adreno_switch_timeouts==timeouts+1 && p.submit.recoveryEpoch()==epoch+1);
             /* Sent meanwhile: another queue's low work goes to the first ring, the waiting queue's stays behind its own jobs. */
             p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,9,&d,&ringclock)==0 && p.ring.lastSubmitted()==d);
@@ -919,7 +921,8 @@ int main()
             const uint32_t timeouts=native_adreno_switch_timeouts;
             for(uint32_t turn=1;turn<=5;++turn) {
                 p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&l,&ringclock)==0 && low.lastSubmitted()==l && (cp.regs[0x08a0]&1));
-                clock_us+=1000001;CHECK(p.submit.retireCompleted()==0 && p.submit.deadReason()==2 && native_adreno_switch_timeouts==timeouts+turn);
+                clock_us+=500000;CHECK(p.submit.retireCompleted()==0 && p.submit.deadReason()==0);
+                clock_us+=500001;CHECK(p.submit.retireCompleted()==0 && p.submit.deadReason()==2 && native_adreno_switch_timeouts==timeouts+turn);
                 CHECK(p.submit.retireCompleted()==0 && native_adreno_switch_timeouts==timeouts+turn);
                 p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&h,&ringclock)==0);
                 clock_us+=500;finishSwitch();CHECK(p.submit.retireCompleted()==0);     /* seen by a retirement */
@@ -937,7 +940,8 @@ int main()
             NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t l=0;
             cp.regs[0x0210]=0x800001;clock_us=100;
             p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&l,&ringclock)==0);
-            clock_us+=1000001;CHECK(p.submit.retireCompleted()==0 && p.submit.deadReason()==2);
+            clock_us+=500000;CHECK(p.submit.retireCompleted()==0 && p.submit.deadReason()==0);
+            clock_us+=500001;CHECK(p.submit.retireCompleted()==0 && p.submit.deadReason()==2);
             refuse=true;finishSwitch();CHECK(!p.submit.preemptIrq() && p.submit.preemptDead() && !p.submit.lateSwitches());
             refuse=false;CHECK(!p.submit.preemptIrq() && p.submit.preemptDead());
         }
@@ -959,6 +963,45 @@ int main()
             lowfence[1]=l;CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==0);
         }
         std::puts("PASS the hang check asks for a switch before it calls a ring out of reach");
+        /* 8. While the CP moves in the ring it leaves, the switch is waited for, however long: a job of 3 s with the compositor behind it. */
+        {
+            Path p;NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
+            makePair(p,low,lowmem,sizeof(lowmem),lowfence,sizeof(lowfence),rec,info);
+            NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t l=0,h=0,l2=0;bool hung=true;
+            const auto start=[&](uint32_t wait_us) {
+                cp.regs[0x0210]=0x800001;
+                p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&l,&ringclock)==0);
+                finishSwitch();CHECK(p.submit.preemptIrq() && low.current());
+                clock_us+=wait_us;p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&h,&ringclock)==0 && (cp.regs[0x08a0]&1));
+            };
+            const auto end=[&] {
+                lowfence[1]=low.lastSubmitted();finishSwitch();CHECK(p.submit.preemptIrq() && p.ring.current());
+                fencemem[1]=h;clock_us+=3000;CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==0 && p.submit.deadReason()==0);
+            };
+            const uint32_t timeouts=native_adreno_switch_timeouts;
+            clock_us=100;cp.regs[0x092d]=0x9000;start(5000);
+            for(unsigned i=0;i<6;++i) {
+                clock_us+=500000;cp.regs[i&1?0x092d:0x0a74]-=0x800;                    /* the second IB's dwords left, of BR or of BV */
+                CHECK(p.submit.hangCheck(&hung)==0 && p.submit.deadReason()==0 && native_adreno_switch_timeouts==timeouts);
+            }
+            /* New low work meanwhile stays on its ring, and nothing was given up when the switch comes. */
+            p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,9,&l2,&ringclock)==0 && low.lastSubmitted()==l2);
+            end();CHECK(!p.submit.lateSwitches());
+            /* It moved, then stood for more than a second: given up a second after the last movement, not before. */
+            start(5000);const uint64_t asked=clock_us;
+            clock_us=asked+500000;CHECK(p.submit.retireCompleted()==0);
+            clock_us=asked+1100000;cp.regs[0x092d]-=1;CHECK(p.submit.retireCompleted()==0 && p.submit.deadReason()==0);
+            clock_us=asked+2000000;CHECK(p.submit.retireCompleted()==0 && p.submit.deadReason()==0);
+            clock_us=asked+2200001;CHECK(p.submit.retireCompleted()==0 && p.submit.deadReason()==2 && native_adreno_switch_timeouts==timeouts+1);
+            end();CHECK(p.submit.lateSwitches()==1);
+            /* The first look after the limit decides nothing, nor does one right behind it: the CP needs time to be seen moving. */
+            start(5000);
+            clock_us+=1500000;CHECK(p.submit.retireCompleted()==0 && p.submit.deadReason()==0);
+            clock_us+=1000;CHECK(p.submit.retireCompleted()==0 && p.submit.deadReason()==0);
+            clock_us+=199000;CHECK(p.submit.retireCompleted()==0 && p.submit.deadReason()==2);
+            end();CHECK(p.submit.lateSwitches()==2);
+        }
+        std::puts("PASS a switch is waited for while the CP moves in the ring it leaves");
         /* M4.8 Component C: lock-free display fence-watch hooks (per-surface ring wake, global wake,
          * one-shot delivery, disarm, Dekker already-done wake, and recovery force-wake). */
         {

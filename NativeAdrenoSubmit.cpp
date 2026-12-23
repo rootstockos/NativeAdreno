@@ -547,6 +547,29 @@ const NativeAdrenoSubmit::Job *NativeAdrenoSubmit::pendingOn(unsigned index)
         if(job.active && job.ring==index && (int32_t)(job.fence-done)>0 && (!first || (int32_t)(job.fence-first->fence)<0))first=&job;
     return first;
 }
+/* Whether the switch in flight is given up: older than PreemptSwitchTimeoutUs, and over that time no look found the CP further on in the
+ * ring it leaves. A single job of a second and more is legal, and the CP switches when it comes to the job's end. The looks start only
+ * when the switch is late already (PreemptLookFirstUs) and lie PreemptLookUs apart, so an ordinary switch reads no register for them; at
+ * least two looks are compared, however late the first came. The CP's words are left in `progress`. */
+bool NativeAdrenoSubmit::switchStands(uint32_t progress[6])
+{
+    if(!preempt_.timedOut(PreemptLookFirstUs))return false;
+    const uint64_t now=clock_now_?clock_now_(clock_cookie_):0;
+    if(!now)return preempt_.timedOut(PreemptSwitchTimeoutUs);
+    if(switch_look_us_ && now-switch_look_us_<PreemptLookUs)return false;
+    uint32_t bv[5]={};
+    if(ring(0)->progressState(progress) || ring(0)->bvProgressState(bv)) {
+        /* Registers that cannot be read show no progress: the plain limit. */
+        return preempt_.timedOut(PreemptSwitchTimeoutUs);
+    }
+    const bool first=!switch_look_us_;
+    const bool moved=!first && (memcmp(switch_cp_,progress,sizeof(switch_cp_)) || memcmp(switch_bv_,bv,sizeof(switch_bv_)));
+    memcpy(switch_cp_,progress,sizeof(switch_cp_));memcpy(switch_bv_,bv,sizeof(switch_bv_));
+    switch_look_us_=now;
+    if(moved)switch_moved_us_=now;
+    if(first || moved)return false;
+    return preempt_.timedOut(PreemptSwitchTimeoutUs) && (!switch_moved_us_ || now-switch_moved_us_>PreemptSwitchTimeoutUs);
+}
 /* Switch by requested priority. Queue FIFO is preserved at submission; explicit cross-queue waits are resolved by the client.
  * IB handles describe command storage, not the resources it accesses, so they cannot prove dependencies. */
 void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
@@ -556,10 +579,10 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
     /* A switch the interrupt saw finish (or that finished while its handler could not take the lock) is taken first. */
     if(preempt_.inFlight()) {
         if(!completeSwitch()) {
-            /* The CP has not finished a switch in time: no more are tried until it does (completeSwitch) or recover() restarts the GPU. */
-            if(!preempt_dead_ && preempt_.timedOut(PreemptSwitchTimeoutUs)) {
-                uint32_t progress[6]={};
-                (void)ring(0)->progressState(progress);
+            /* The CP has not finished a switch in time, and has not moved in the ring it leaves for as long: no more are tried until it does
+             * (completeSwitch) or recover() restarts the GPU. */
+            uint32_t progress[6]={};
+            if(!preempt_dead_ && switchStands(progress)) {
                 {
                     /* The CP's state at a switch it never finished, for the first two: the stall words (as native_adreno_stall), the
                      * switch control word and rings, then the ring's progress words. */
@@ -620,7 +643,7 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
         uint64_t ttbr0=0;
         if(incoming->executedTable(&ttbr0)) {markPreemptDead(5);return;}
         (void)NativeAdrenoPreempt::writeSmmuInfo(preempt_setup_.pages.smmu_cpu[i],ttbr0,uint32_t(ttbr0>>48),0);
-        if(preempt_.trigger(i,true)) {incoming->clearRestoreWptr();preempt_nudges_=0;aging_grant_=i==1 && high;ring(0)->setCurrent(false);ring(1)->setCurrent(false);return;}
+        if(preempt_.trigger(i,true)) {incoming->clearRestoreWptr();preempt_nudges_=0;switch_look_us_=switch_moved_us_=0;aging_grant_=i==1 && high;ring(0)->setCurrent(false);ring(1)->setCurrent(false);return;}
         /* The trigger itself refused (a register write failed): the second ring cannot be reached, so it is given up at once and the
          * jobs already queued on it are replayed by the restart the hang check asks for. */
         preempt_.noteSkipped();
