@@ -242,7 +242,9 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
         NativeAdrenoParamsSubmitManifest | NativeAdrenoParamsSubmitManifestSeed |
         (statusPageEnabled()?NativeAdrenoParamsStatusPage:0u)|
         (importRwCoherentAllowed()?NativeAdrenoParamsImportRwCoherent:0u)|
-        NativeAdrenoParamsImportUncachedProbe;
+        NativeAdrenoParamsImportUncachedProbe |
+        /* Only with a way to take it back while clients run, and not after it was. */
+        (systemWriteCombined() && statusPageEnabled() && !native_adreno_wc_distrusted?NativeAdrenoParamsOwnWriteCombined:0u);
     params->max_bo_bytes=maxBoBytes();
     return kIOReturnSuccess;
 }
@@ -879,7 +881,31 @@ IOReturn NativeAdrenoUserClient::cpuMap(const NativeAdrenoAbiBoCpuMap *request,
     if(entry->mapping_leases==UINT32_MAX)return kIOReturnNoResources;
     ++entry->mapping_leases;
     reply->token=entry->token;reply->bytes=entry->memory.bytes();
+    reply->flags=entry->memory.writeCombined()?NativeAdrenoViewWriteCombined:0u;
     return kIOReturnSuccess;
+}
+extern "C" {int (*native_adreno_user_attr)(uint64_t,uint64_t *,uint8_t *);}
+void NativeAdrenoUserClient::auditView(uint32_t token,uint64_t va,NativeAdrenoViewAudit *out)
+{
+    const NativeAdrenoMemory *memory=out && va && native_adreno_user_attr?memoryForToken(token):nullptr;
+    if(!memory || !memory->writeCombined())return;
+    ++out->views;
+    const uint64_t page=NativeAdrenoCpuPageBytes();
+    size_t span=0;
+    for(uint64_t at=0;at<memory->bytes();at+=page) {
+        while(span<memory->spanCount() && at-memory->spans()[span].offset>=memory->spans()[span].bytes)++span;
+        if(span==memory->spanCount())return;
+        uint64_t physical=0;uint8_t attribute=0;
+        if(native_adreno_user_attr(va+at,&physical,&attribute)) {++out->absent;continue;}
+        const uint64_t own=memory->spans()[span].physical+(at-memory->spans()[span].offset);
+        if((physical^own)&~(page-1)) {++out->foreign;continue;}
+        if(NativeAdrenoAttributeCached(attribute))++out->cached;else ++out->uncached;
+    }
+}
+void NativeAdrenoUserClient::distrustWriteCombined()
+{
+    if(vm_)vm_->distrustWriteCombined();
+    if(!native_adreno_wc_distrusted)native_adreno_wc_distrusted=native_adreno_submit_ibs[0]+1;
 }
 IOReturn NativeAdrenoUserClient::cpuUnmap(const NativeAdrenoAbiBoCpuUnmap *request)
 {

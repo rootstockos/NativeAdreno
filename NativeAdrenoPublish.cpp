@@ -367,6 +367,7 @@ static void publishSharedStatus()
     if(poisoned)flags|=NativeAdrenoStatusPoisoned;
     else if(g.interrupts && g.wake_by_interrupt)flags|=NativeAdrenoStatusIrqRetire;
     if(g.submit->preemption() && !g.submit->preemptDead())flags|=NativeAdrenoStatusPreemption;
+    if(native_adreno_wc_distrusted)flags|=NativeAdrenoStatusOwnViewCached;
     const uint32_t s=__atomic_load_n(&p->seq,__ATOMIC_RELAXED);
     __atomic_store_n(&p->seq,s+1u,__ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE); /* prevent payload stores reordering before odd seq */
@@ -771,6 +772,8 @@ class AGXDeviceUserClient : public IOUserClient {
     size_t view_capacity_=0;
     bool growViews(uint32_t token);
     void dropViews(uint32_t token);
+    uint32_t view_audits_=0;   /* submissions with gpu-audit=1; auditViews picks its turns by it */
+    void auditViews();
     static IOReturn action(OSObject *target,void *reference,IOExternalMethodArguments *arguments);
     IOReturn run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size);
     IOReturn runTimed(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,uint64_t *lockWait);
@@ -1077,8 +1080,12 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
             if(!ranges)status=kIOReturnNoMemory;
             else {
                 for(size_t i=0;i<count;++i)ranges[i]={backing->spans()[i].physical,backing->spans()[i].bytes};
-                IOMemoryDescriptor *descriptor=IOMemoryDescriptor::withAddressRanges(ranges,(UInt32)count,
-                    static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryTypePhysical64),nullptr);
+                /* IOKit drops the cache mode of *options below (mapClientMemory64 takes the client's own bits instead), and a physical
+                 * descriptor that names none takes the attribute its first page has at the first mapping. A write-combined BO's view
+                 * names it, so the client's mapping does not depend on what an earlier view left on that page. */
+                IOMemoryDescriptor *descriptor=IOMemoryDescriptor::withOptions(ranges,(UInt32)count,0,nullptr,
+                    static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryTypePhysical64)|
+                    (backing->writeCombined()?static_cast<IOOptionBits>(kIOWriteCombineCache)<<kIOMemoryBufferCacheShift:0u),nullptr);
                 IODeleteData(ranges,IOAddressRange,count);
                 if(!descriptor)status=kIOReturnNoMemory;
                 else {
@@ -1358,8 +1365,68 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
     native_adreno_metal_diag.last_status=uint32_t(status);
     return status;
 }
+/* The calling thread's own translation of va, as the CPU makes it: PAR_EL1 holds the page's physical address and its attribute. The way of
+ * XNU's mmu_uvtop, which returns the address alone. */
+static int userAttribute(uint64_t va,uint64_t *physical,uint8_t *attribute)
+{
+    uint64_t par=1;
+#if defined(__aarch64__) || defined(__arm64__)
+    uint64_t daif=0;
+    if(va>>47)return 1;
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0xf\n\tat s1e0r, %2\n\tisb\n\tmrs %1, par_el1\n\tmsr daif, %0"
+        : "=&r"(daif),"=&r"(par) : "r"(va) : "memory");
+#endif
+    if(par&1)return 1;
+    *physical=par&UINT64_C(0x0000fffffffff000);*attribute=uint8_t(par>>56);
+    return 0;
+}
+/* gpu-audit=1: whether the client's own mappings of its write-combined BOs are what BoCpuMap told it. The line audit in
+ * NativeAdrenoSubmit::submit sees a cacheable view only through a line that is dirty at that moment, and only in the IBs; this reads the
+ * mappings themselves, in the client's thread, before its first 16 submissions and every 1024th. The status page is the control: every
+ * client maps it cacheable, so a look that does not read that says nothing about the rest (native_adreno_wc_seen [8] and [9] differ).
+ * A cacheable page ends the trust: the kernel maintains this submission (all but pool grants outside its DRAM, which only the client can
+ * reach), and every process cleans its own BOs from its next. */
+void AGXDeviceUserClient::auditViews()
+{
+    ++view_audits_;
+    if(view_audits_>16 && (view_audits_&1023))return;
+    NativeAdrenoViewAudit seen{};
+    uint32_t unmapped=0,control=0,cached=0;
+    /* The mapping IOKit already has of a descriptor in this task (kIOMapReference makes none), as IOConnectUnmapMemory64 finds it. */
+    const auto mappedAt=[](IOMemoryDescriptor *descriptor,IOOptionBits options)->uint64_t {
+        IOMemoryMap *map=descriptor->createMappingInTask(current_task(),0,kIOMapAnywhere|kIOMapReference|options);
+        const uint64_t va=map?map->getAddress():0;
+        if(map)map->release();
+        return va;
+    };
+    IOLockLock(g.lock);
+    if(live_) {
+        if(const uint64_t va=gStatusPage?mappedAt(gStatusPage,kIOMapReadOnly):0) {
+            uint64_t physical=0;uint8_t attribute=0;
+            if(!native_adreno_user_attr(va,&physical,&attribute)) {control=1;cached=NativeAdrenoAttributeCached(attribute);}
+        }
+        for(size_t i=0;i<view_capacity_;++i) {
+            if(!views_[i].descriptor)continue;
+            const uint64_t va=mappedAt(views_[i].descriptor,0);
+            if(va)core_->auditView(views_[i].token,va,&seen);else ++unmapped;
+        }
+        const uint32_t kib=uint32_t(NativeAdrenoCpuPageBytes()>>10);
+        volatile uint32_t *n=native_adreno_wc_seen;
+        n[1]=n[1]+1;n[2]=n[2]+seen.views;n[3]=n[3]+seen.uncached*kib;n[5]=n[5]+seen.absent*kib;n[6]=n[6]+seen.foreign;
+        n[7]=n[7]+unmapped;n[8]=n[8]+control;n[9]=n[9]+cached;
+        if(seen.cached) {
+            if(!n[4])n[10]=uint32_t(pid_);
+            n[4]=n[4]+seen.cached;
+            core_->distrustWriteCombined();
+            publishSharedStatus();
+        }
+    }
+    IOLockUnlock(g.lock);
+}
 IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size)
 {
+    if((method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest) && live_ && !kernel_ && NativeAdrenoAuditsWanted())
+        auditViews();
     uint64_t lockClock[LockClockWords]={};
     const uint64_t entered=mach_absolute_time();
     const IOReturn status=runTimed(method,input,input_size,output,output_size,lockClock);
@@ -2127,6 +2194,7 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
         g.wake_lock=IOLockAlloc();
         g.fence_call=g.wake_lock?thread_call_allocate(fenceCall,nullptr):nullptr;
     }
+    native_adreno_user_attr=userAttribute;
     g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.input_bits=input_bits;g.output_bits=output_bits;
     /* Per-process address spaces: without table switching every user connection would be refused (createVm needs it). */
     g.context=NativeAdrenoGpuContextObject();

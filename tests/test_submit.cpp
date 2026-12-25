@@ -236,12 +236,13 @@ int main()
             audited.push_back(physical);audited.push_back(bytes);
             if(fail)return 1;
             *dirty+=dirty_lines;*stale+=1;return 0;};
-        const uint32_t submissions=native_adreno_wc_audit[0],lines=native_adreno_wc_audit[1];
+        const uint32_t submissions=native_adreno_wc_audit[0],lines=native_adreno_wc_audit[1],ibs=native_adreno_wc_seen[0];
         const unsigned physical=fixture.physical_calls,owned=fixture.cache_calls;
         uint32_t fence=0;
         CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==1);
         CHECK(audited.size()==2 && audited[0]==p.object.spans()[0].physical && audited[1]==4096);
         CHECK(native_adreno_wc_audit[0]==submissions+1 && native_adreno_wc_audit[1]==lines+64 && native_adreno_wc_distrusted==0);
+        CHECK(native_adreno_wc_seen[0]==ibs+1);
         CHECK(fixture.physical_calls==physical && fixture.cache_calls==owned && p.vm.writeCombinedTrusted());   /* no maintenance */
         CHECK(p.submit.fencePending(1) && !p.submit.fencePending(2));   /* one ring: pending until the CP writes it; 2 was never handed out */
         fencemem[1]=1;CHECK(!p.submit.fencePending(1));
@@ -256,7 +257,7 @@ int main()
         fencemem[1]=3;CHECK(p.submit.wait(3,&ringclock,1000)==kIOReturnSuccess);
         CHECK(p.submit.detach()==kIOReturnSuccess);
     }
-    /* The audit compares only the first 16 submissions after attach; the re-assertion runs at each. */
+    /* The audit compares only the first 16 submissions after attach and every 1024th; the re-assertion runs at each. */
     {
         Path p;CHECK(exposed(p,true)==kIOReturnSuccess);
         NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};
@@ -269,6 +270,13 @@ int main()
             fencemem[1]=n;CHECK(p.submit.wait(n,&ringclock,1000)==kIOReturnSuccess);
         }
         CHECK(calls==16 && native_adreno_wc_audit[0]==submissions+16 && p.vm.writeCombinedTrusted());
+        for(uint32_t n=25;n<=2050;++n) {
+            uint32_t fence=0;
+            fencemem[0]=cp.regs[0x0806]=p.ring.writePointer();   /* the CP read all of it: the ring has room */
+            CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==n);
+            fencemem[1]=n;CHECK(p.submit.wait(n,&ringclock,1000)==kIOReturnSuccess);
+        }
+        CHECK(calls==18 && p.vm.writeCombinedTrusted());
         native_adreno_line_audit=nullptr;
         CHECK(p.submit.detach()==kIOReturnSuccess);
     }

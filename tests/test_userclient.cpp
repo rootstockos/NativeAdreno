@@ -6,6 +6,7 @@ extern "C" {
 extern volatile uint32_t native_adreno_io_coherent;
 extern volatile uint32_t native_adreno_owned_coherent;
 extern volatile uint32_t native_adreno_import_rw_coherent;
+extern volatile uint32_t native_adreno_wc_enabled;
 }
 static bool test_import_uncached_override = false;
 bool NativeAdrenoPagesUncached(const NativeAdrenoPhysicalSpan *spans, size_t count) {
@@ -17,6 +18,7 @@ bool NativeAdrenoPagesUncached(const NativeAdrenoPhysicalSpan *spans, size_t cou
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <map>
 extern "C" volatile uint32_t native_adreno_io_coherent;
 extern "C" volatile uint32_t native_adreno_coherent_skips[4];
 extern "C" uint32_t native_adreno_submit_count(void);
@@ -725,6 +727,110 @@ int main()
         CHECK(p.client.freeBo(&released)==kIOReturnSuccess);
         CHECK(p.client.cpuMap(&map,&mapped)==kIOReturnBadArgument);
         CHECK(p.client.close()==kIOReturnSuccess);
+    }
+    /* What a client is told of its own BOs' cache mode: a bit in the answer to Query, only while the status page can take it back, and per
+     * view whether that BO is write-combined. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoAbiParams q{};
+        const bool page=NativeAdrenoUserClient::statusPageEnabled();
+        const auto told=[&] {CHECK(p.client.query(&q)==kIOReturnSuccess);return (q.flags&NativeAdrenoParamsOwnWriteCombined)!=0;};
+        const auto view=[&](bool combined) {
+            native_adreno_wc_enabled=combined;
+            NativeAdrenoAbiBoAlloc alloc{8192,12,0};NativeAdrenoAbiBoAllocReply allocated{};
+            CHECK(p.client.allocBo(&alloc,&allocated)==kIOReturnSuccess);
+            NativeAdrenoAbiBoCpuMap map{allocated.handle};NativeAdrenoAbiBoCpuMapReply mapped{};
+            CHECK(p.client.cpuMap(&map,&mapped)==kIOReturnSuccess && mapped.bytes==8192);
+            CHECK(p.client.memoryOf(allocated.handle)->writeCombined()==combined);
+            NativeAdrenoAbiBoCpuUnmap unmap{allocated.handle,mapped.token,0};
+            CHECK(p.client.cpuUnmap(&unmap)==kIOReturnSuccess);
+            NativeAdrenoAbiBoFree released{allocated.handle};CHECK(p.client.freeBo(&released)==kIOReturnSuccess);
+            native_adreno_wc_enabled=1;
+            return mapped.flags;
+        };
+        NativeAdrenoUserClient::setStatusPageEnabled(false);CHECK(!told());
+        NativeAdrenoUserClient::setStatusPageEnabled(true);CHECK(told());
+        native_adreno_wc_enabled=0;CHECK(!told());native_adreno_wc_enabled=1;
+        native_adreno_wc_distrusted=3;CHECK(!told());native_adreno_wc_distrusted=0;CHECK(told());
+        CHECK(view(true)==NativeAdrenoViewWriteCombined && view(false)==0);
+        NativeAdrenoUserClient::setStatusPageEnabled(page);
+        CHECK(p.client.close()==kIOReturnSuccess);
+    }
+    /* The look at a client's own mappings (gpu-audit=1). The hook stands for the client's page tables: va page -> physical, attribute. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        const bool page=NativeAdrenoUserClient::statusPageEnabled();
+        NativeAdrenoUserClient::setStatusPageEnabled(true);
+        struct Leaf {uint64_t physical;uint8_t attribute;};
+        static std::map<uint64_t,Leaf> tables;tables.clear();
+        native_adreno_user_attr=[](uint64_t va,uint64_t *physical,uint8_t *attribute) {
+            const auto it=tables.find(va&~UINT64_C(4095));
+            if(it==tables.end())return 1;
+            *physical=it->second.physical|(va&4095);*attribute=it->second.attribute;return 0;};
+        const auto make=[&](uint64_t bytes,uint64_t *handle) {
+            NativeAdrenoAbiBoAlloc alloc{bytes,12,0};NativeAdrenoAbiBoAllocReply allocated{};
+            CHECK(p.client.allocBo(&alloc,&allocated)==kIOReturnSuccess);*handle=allocated.handle;
+            NativeAdrenoAbiBoCpuMap map{allocated.handle};NativeAdrenoAbiBoCpuMapReply mapped{};
+            CHECK(p.client.cpuMap(&map,&mapped)==kIOReturnSuccess);return mapped.token;};
+        const auto drop=[&](uint64_t handle,uint32_t token) {
+            NativeAdrenoAbiBoCpuUnmap unmap{handle,token,0};CHECK(p.client.cpuUnmap(&unmap)==kIOReturnSuccess);
+            NativeAdrenoAbiBoFree released{handle};CHECK(p.client.freeBo(&released)==kIOReturnSuccess);};
+        const auto enter=[&](uint64_t va,uint64_t handle,uint8_t attribute) {
+            const NativeAdrenoMemory *memory=p.client.memoryOf(handle);
+            for(size_t i=0;i<memory->spanCount();++i)for(uint64_t at=0;at<memory->spans()[i].bytes;at+=4096)
+                tables[va+memory->spans()[i].offset+at]={memory->spans()[i].physical+at,attribute};};
+        const uint64_t A=UINT64_C(0x100000000),B=UINT64_C(0x200000000);
+        uint64_t handle=0;const uint32_t token=make(16384,&handle);
+        enter(A,handle,0x44);tables.erase(A+8192);   /* a page the client never touched */
+        NativeAdrenoViewAudit seen{};
+        p.client.auditView(token,A,&seen);
+        CHECK(seen.views==1 && seen.uncached==3 && seen.cached==0 && seen.absent==1 && seen.foreign==0);
+        /* Every encoding a CPU can keep a line under, and those it cannot. */
+        for(const uint8_t a:{0xff,0xbb,0xf0,0xa0,0x4f,0xf4})CHECK(NativeAdrenoAttributeCached(a));
+        for(const uint8_t a:{0x00,0x01,0x04,0x08,0x0c,0x0d,0x40,0x44})CHECK(!NativeAdrenoAttributeCached(a));
+        /* Not one of the client's views, not mapped, no hook: nothing is claimed to have been seen. */
+        NativeAdrenoViewAudit none{};
+        p.client.auditView(token+1,A,&none);p.client.auditView(token,0,&none);
+        {auto hook=native_adreno_user_attr;native_adreno_user_attr=nullptr;p.client.auditView(token,A,&none);native_adreno_user_attr=hook;}
+        CHECK(none.views==0 && none.uncached==0);
+        /* Planted: the buffer changed hands. Its BO is freed and another BO's pages are mapped at the address the look still has; then
+         * the freed pages belong to a new BO, whose own mapping is the one that counts. */
+        uint64_t other=0;const uint32_t second=make(16384,&other);
+        enter(A,other,0x44);
+        NativeAdrenoViewAudit moved{};p.client.auditView(token,A,&moved);
+        CHECK(moved.views==1 && moved.uncached==0 && moved.foreign==4);
+        drop(handle,token);
+        NativeAdrenoViewAudit gone{};p.client.auditView(token,A,&gone);CHECK(gone.views==0);
+        const uint32_t again=make(16384,&handle);
+        enter(B,handle,0xff);   /* the next owner of the same slot maps it cacheable */
+        NativeAdrenoViewAudit next{};p.client.auditView(again,B,&next);
+        CHECK(next.views==1 && next.cached==4 && next.uncached==0);
+        /* Planted: one cacheable page of a write-combined BO. The kernel maintains this client's BOs from this submission on, through their
+         * physical pages, and nobody is told the bit any more. */
+        enter(A,other,0x44);tables[A+4096].attribute=0xff;
+        NativeAdrenoViewAudit bad{};p.client.auditView(second,A,&bad);
+        CHECK(bad.cached==1 && bad.uncached==3);
+        NativeAdrenoAbiBoMap map{other,0x800000,3,0,2,0};NativeAdrenoAbiBoMapReply mapped{};
+        CHECK(p.client.mapBo(&map,&mapped)==kIOReturnSuccess);
+        NativeAdrenoAbiSubmit submit{};submit.buffer_count=1;submit.buffers[0]={other,0x800000,1024};
+        NativeAdrenoAbiSubmitReply reply{};
+        unsigned physical=fixture.physical_calls;
+        CHECK(p.client.submit(&submit,&reply,&ringclock)==kIOReturnSuccess && fixture.physical_calls==physical);
+        fencemem[1]=reply.fence;
+        NativeAdrenoAbiParams q{};
+        CHECK(p.client.query(&q)==kIOReturnSuccess && (q.flags&NativeAdrenoParamsOwnWriteCombined));
+        p.client.distrustWriteCombined();
+        CHECK(p.client.submit(&submit,&reply,&ringclock)==kIOReturnSuccess && fixture.physical_calls>physical);
+        CHECK(p.client.query(&q)==kIOReturnSuccess && !(q.flags&NativeAdrenoParamsOwnWriteCombined));
+        fencemem[1]=reply.fence;
+        /* A BO that is not write-combined is the client's to clean and is not looked at. */
+        native_adreno_wc_enabled=0;
+        uint64_t plain=0;const uint32_t third=make(4096,&plain);
+        native_adreno_wc_enabled=1;enter(B+65536,plain,0xff);
+        NativeAdrenoViewAudit skipped{};p.client.auditView(third,B+65536,&skipped);CHECK(skipped.views==0);
+        native_adreno_user_attr=nullptr;native_adreno_wc_distrusted=0;
+        NativeAdrenoUserClient::setStatusPageEnabled(page);
+        CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);
     }
     /* Queue objects bind submissions and must be drained before close. */
     {

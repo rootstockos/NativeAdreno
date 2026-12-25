@@ -33,10 +33,12 @@ extern "C" void native_adreno_disarm_display_watch(void);
  * three values differ and [5..7] the first such sample. */
 extern "C" volatile uint32_t native_adreno_coherence[8];
 /* The write-combine audit (int-100), see NativeAdrenoSubmit.cpp, and the submission (1-based) that ended the trust; 0 = never. */
-extern "C" volatile uint32_t native_adreno_wc_audit[6];
+extern "C" volatile uint32_t native_adreno_wc_audit[6],native_adreno_wc_seen[11];
 extern "C" volatile uint32_t native_adreno_wc_distrusted;
+extern "C" volatile uint32_t native_adreno_submit_ibs[4];
 /* gpu-audit (NativeAdrenoSubmit.cpp): 0 the submissions run no line audit, 1 they do, ~0 the boot argument is not read yet. */
 extern "C" volatile uint32_t native_adreno_audit_mode;
+bool NativeAdrenoAuditsWanted();
 /* The jobs' GPU time, kept for every job at its retirement (NativeAdrenoSubmit::noteJobTime), with or without diag=1.
  * native_adreno_job_time: [0] jobs timed, [1] of them by the CP's stamps (gpu-timeline=1 or diag=1), [2] over 8 ms (one frame at
  * 120 Hz), [3] over 16 ms, [4] over 33 ms, [5] over 100 ms, [6] the longest (us), [7] rows written to native_adreno_slow_jobs.
@@ -274,7 +276,7 @@ private:
     uint32_t stall_begin_bv_[5]{};   /* and the BV thread's */
     uint64_t ring_retired_us_[2]{};uint32_t ring_retired_fence_[2]{};   /* the newest retirement seen on each ring */
     bool attached_=false,poisoned_=false;
-    uint32_t audit_tick_=0;   /* submissions since attach; every eighth one audits its IB lines */
+    uint32_t audit_tick_=0;   /* submissions since attach; the audit picks its turns by it */
     /* submit()'s distinct buffers and ring words: too large for the kernel stack at 128 IBs (callers serialize every method) */
     uint64_t scratch_handles_[NativeAdrenoSubmitMaxBuffers]{};
     uint32_t scratch_words_[NativeAdrenoSubmitMaxBuffers*4]{};

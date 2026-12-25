@@ -21,6 +21,12 @@ extern "C" {volatile uint32_t native_adreno_wc_distrusted;}
  * [3] stale clean lines, [4] the last audit failure (any failure also ends the trust), [5] pages found back at the default attribute
  * and write-combined again. */
 extern "C" {volatile uint32_t native_adreno_wc_audit[6];}
+/* What stood behind a "no dirty line": [0] IBs the audit compared. The rest is the look at the clients' own mappings of their
+ * write-combined BOs (AGXDeviceUserClient::auditViews), which needs no dirty line to find a cacheable one: [1] looks, [2] views, [3] KiB
+ * mapped non-cacheable, [4] pages mapped cacheable, [5] KiB not mapped when looked at, [6] pages in the range that were not the BO's,
+ * [7] views IOKit had no mapping of, [8] looks at the control (the status page, which every client maps cacheable), [9] of them that
+ * read cacheable as they must, [10] the pid of the first cacheable page. */
+extern "C" {volatile uint32_t native_adreno_wc_seen[11];}
 extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
 /* The line audits before a submission (the write-combined IBs of the first 16, the synchronized driver buffers of the first 8 and of
  * every 1024th) are diagnostics: they detect a CPU cache that holds a line the GPU should have seen, and on one they switch to
@@ -30,7 +36,7 @@ extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
  * spent over the session (1.5 ms each, under the driver's lock), and every 1024th submission paid one more. `gpu-audit=1` runs them
  * again as before; this word is 0 (off), 1 (on) or ~0 before the boot argument is read. */
 extern "C" {volatile uint32_t native_adreno_audit_mode=~0u;}
-static bool auditsWanted()
+bool NativeAdrenoAuditsWanted()
 {
     if(native_adreno_audit_mode==~0u) {
         uint32_t on=0;PE_parse_boot_argn("gpu-audit",&on,sizeof on);
@@ -1092,13 +1098,15 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         uint32_t lines=0,dirty=0,stale=0;size_t budget=SubmitAuditBytes;
         /* The re-assertion above is the correction and runs every time; the audit only detects. It found no dirty line in int-141's
          * 133798 nor in i566's 2765132 (1358 audits of every eighth submission, about 2 ms each under the publish lock, so every eighth
-         * frame of every client waited), so only the first 16 submissions are compared, and only with gpu-audit=1. */
+         * frame of every client waited), so only the first 16 submissions and every 1024th are compared, and only with gpu-audit=1. */
         ++audit_tick_;
-        const bool audit_now=audit_tick_<=16 && auditsWanted();
+        const bool audit_now=(audit_tick_<=16 || !(audit_tick_&1023)) && NativeAdrenoAuditsWanted();
         if(!audit_now)budget=0;
         for(size_t i=0;i<count && budget && !audited;++i) {   /* a failed re-assertion skips the audit and ends the trust */
             const size_t bytes=buffers[i].bytes<budget?(size_t)buffers[i].bytes:budget;
+            const uint32_t before=lines;
             audited=vm_->auditRange(buffers[i].iova,bytes,&lines,&dirty,&stale);budget-=bytes;
+            if(lines!=before)native_adreno_wc_seen[0]=native_adreno_wc_seen[0]+1;
         }
         if(audit_now && audited!=kIOReturnUnsupported) {   /* no board hook (host): nothing to compare */
             native_adreno_wc_audit[0]=native_adreno_wc_audit[0]+1;
@@ -1117,7 +1125,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
      * head of each one as a CPU cache and DRAM hold it (the ring lines the submission before stored are among them); a dirty line (a
      * writer that stored through a cacheable mapping and did not clean) ends that trust for good, and from this submission on they
      * are cleaned every time. */
-    if((native_adreno_submit_ibs[0]<=8 || !(native_adreno_submit_ibs[0]&1023)) && !native_adreno_sync_audit[4] && auditsWanted()) {
+    if((native_adreno_submit_ibs[0]<=8 || !(native_adreno_submit_ibs[0]&1023)) && !native_adreno_sync_audit[4] && NativeAdrenoAuditsWanted()) {
         uint32_t lines=0,dirty=0,stale=0;
         const IOReturn audited=vm_->auditSynchronized(&lines,&dirty,&stale);
         if(audited!=kIOReturnUnsupported) {   /* no board hook (host): nothing to compare */
@@ -1133,7 +1141,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     /* The coherence sample reads the first IB's word through a fresh uncached mapping before and after the publication: every 64th
      * submission only (two such mappings per submission were CPU time on every frame). */
     static uint32_t coherence_turn;
-    const bool sample=auditsWanted() && !(coherence_turn++&63);
+    const bool sample=NativeAdrenoAuditsWanted() && !(coherence_turn++&63);
     if(sample)(void)vm_->sampleWord(buffers[0].iova,&cached,&before);
     vm_->obs3AuditSubmit(manifest,&pending_manifest_,next_owner_,is_ws);
     IOReturn status=vm_->publishMappedScoped(&pending_manifest_,is_ws);

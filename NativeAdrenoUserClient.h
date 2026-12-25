@@ -7,6 +7,16 @@
 #include "NativeAdrenoStatus.h"
 #include "NativeAdrenoHandleIndex.h"
 
+/* The user translation of va in the current address space: its physical address and the memory attribute as MAIR encodes it. Nonzero when
+ * va is not mapped for reading now. Null where the tables cannot be asked (host). */
+extern "C" int (*native_adreno_user_attr)(uint64_t va,uint64_t *physical,uint8_t *attribute);
+/* What auditView saw: write-combined views, their pages mapped non-cacheable and mapped cacheable, the pages not mapped yet, and the
+ * pages of the address range that are not the BO's (the client mapped something else there meanwhile). */
+struct NativeAdrenoViewAudit {uint32_t views,uncached,cached,absent,foreign;};
+/* Whether a CPU cache can hold a line of a page with this attribute: not Device memory, and not Normal memory non-cacheable at both levels
+ * (0x44, or 0x40 as FEAT_XS writes it). */
+static inline bool NativeAdrenoAttributeCached(uint8_t attribute)
+{return (attribute>>4) && attribute!=0x44 && attribute!=0x40;}
 /* Kernel-side body of the Adreno user client, deliberately free of IOKit so it
  * can be exercised on a host. The future IOService/IOUserClient wrapper only
  * copies one fixed ABI record in and out and calls these methods; it must not
@@ -119,6 +129,12 @@ public:
     NativeAdrenoMemory *memoryForToken(uint32_t token);
     /* CPU mappings of the BO of this token that BoCpuMap handed out and BoCpuUnmap has not given back; 0 for no such BO. */
     uint32_t mappingLeases(uint32_t token) const;
+    /* Compares the caller's own mapping of the BO of this token, at va in the current address space, with what BoCpuMap said of it: every
+     * page of a write-combined BO must be mapped non-cacheable. Nothing for any other BO, or without the board's native_adreno_user_attr. */
+    void auditView(uint32_t token,uint64_t va,NativeAdrenoViewAudit *);
+    /* A view of a write-combined BO turned out cacheable: the kernel maintains every BO of this client at each submission, and every
+     * process is told to clean its own BOs again (NativeAdrenoStatusOwnViewCached). */
+    void distrustWriteCombined();
     IOReturn query(NativeAdrenoAbiParams *);
     IOReturn allocBo(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *);
     /* BoAlloc's system pages prepared before the driver's lock (NativeAdrenoMemory::prepareSystem), offered to the next allocBo under the

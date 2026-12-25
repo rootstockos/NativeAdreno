@@ -52,7 +52,10 @@ enum {
     NativeAdrenoParamsSubmitManifestSeed = 16, /* Method 19 carries 24 B cpu_tag entries (P0-B1) + Method 20 GetSurfaceGen (3D-4) */
     NativeAdrenoParamsStatusPage = 32,         /* M4.9 R2-1: RO shared fence/status page via IOConnectMapMemory64(NativeAdrenoStatusPageType) */
     NativeAdrenoParamsImportRwCoherent = 128,  /* Client VM_WIMG_DEFAULT RW imports may request WB-IS coherent map (non-compositor) */
-    NativeAdrenoParamsImportUncachedProbe = 256 /* BoMap reserved=NativeAdrenoMapFlagRequireUncached succeeds iff imported pages are verified ownerUncached (WC/NC) */
+    NativeAdrenoParamsImportUncachedProbe = 256, /* BoMap reserved=NativeAdrenoMapFlagRequireUncached succeeds iff imported pages are verified ownerUncached (WC/NC) */
+    NativeAdrenoParamsOwnWriteCombined = 512    /* BoCpuMap says of each view whether it is write-combined (NativeAdrenoViewWriteCombined): the CPU
+                                                 * keeps no line of such a BO, so its owner need not clean it before a submission. Holds only while the
+                                                 * status page's NativeAdrenoStatusOwnViewCached is clear; read that before every submission */
 };
 enum {
     NativeAdrenoMapFlagRequireUncached = 1     /* BoMap reserved flag: require imported RW non-coherent (wb=0, sh=2) BO to have ownerUncached()==true, else kIOReturnUnsupported */
@@ -120,8 +123,11 @@ struct NativeAdrenoAbiBoCpuMap {
 };
 struct NativeAdrenoAbiBoCpuMapReply {
     uint32_t token;               /* clientMemoryForType selector */
-    uint32_t reserved;            /* zero */
+    uint32_t flags;               /* NativeAdrenoViewWriteCombined or zero */
     uint64_t bytes;               /* bytes the mapping covers */
+};
+enum {
+    NativeAdrenoViewWriteCombined = 1  /* the view and its pages are write-combined */
 };
 struct NativeAdrenoAbiBoCpuUnmap {
     uint64_t handle;
@@ -216,7 +222,8 @@ enum {
     NativeAdrenoStatusPageVer    = 1u,
     NativeAdrenoStatusIrqRetire  = 1u << 0,     /* GPU fence IRQ retirement active & !poisoned */
     NativeAdrenoStatusPoisoned   = 1u << 1,     /* submit poisoned or preempt_dead */
-    NativeAdrenoStatusPreemption = 1u << 2      /* dual-ring preemption enabled */
+    NativeAdrenoStatusPreemption = 1u << 2,     /* dual-ring preemption enabled */
+    NativeAdrenoStatusOwnViewCached = 1u << 3   /* a CPU cache was found to hold lines of a write-combined BO: clean own BOs before every submission again, for good */
 };
 struct NativeAdrenoSharedStatus {
     uint32_t magic;           /* +0x00: NativeAdrenoStatusPageMagic */
